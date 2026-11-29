@@ -5,11 +5,12 @@
 /// - Updates block builder fee info
 /// - Coordinates the switch between Block Engine bundle processing and BAM
 /// - Starts BAM discovery process should a registry URL be provided for BAM
+use crate::validator::ClientMode;
 use std::{
     net::{Ipv4Addr, SocketAddr, SocketAddrV4},
     str::FromStr,
     sync::{
-        Arc, RwLock,
+        Arc, Mutex, RwLock,
         atomic::{AtomicBool, Ordering},
     },
 };
@@ -21,6 +22,7 @@ use {
         },
         bam_dependencies::{BamConnectionState, BamDependencies, BamOutboundMessage},
         bam_discovery::BamDiscovery,
+        banking_channels::BankingPacketSender,
         proxy::block_engine_stage::BlockBuilderFeeInfo,
     },
     arc_swap::ArcSwap,
@@ -83,6 +85,8 @@ impl BamManager {
         outbound_receiver: mpsc::Receiver<BamOutboundMessage>,
         poh_recorder: Arc<RwLock<PohRecorder>>,
         identity_notifiers: Arc<RwLock<KeyUpdaters>>,
+        non_vote_sender: BankingPacketSender,
+        client_mode: Arc<Mutex<ClientMode>>,
     ) -> Self {
         let identity_changed = Arc::new(AtomicBool::new(false));
         let new_identity = Arc::new(ArcSwap::from_pointee(None));
@@ -109,6 +113,8 @@ impl BamManager {
                     poh_recorder,
                     identity_changed,
                     new_identity,
+                    non_vote_sender,
+                    client_mode,
                 )
             }),
         }
@@ -122,6 +128,8 @@ impl BamManager {
         poh_recorder: Arc<RwLock<PohRecorder>>,
         identity_changed: Arc<AtomicBool>,
         new_identity: Arc<ArcSwap<Option<Pubkey>>>,
+        non_vote_sender: BankingPacketSender,
+        client_mode: Arc<Mutex<ClientMode>>,
     ) {
         let runtime = tokio::runtime::Builder::new_multi_thread()
             .worker_threads(8)
@@ -139,8 +147,22 @@ impl BamManager {
         let shared_leader_state = poh_recorder.read().unwrap().shared_leader_state();
 
         let mut bam_client_id_set = false;
+        let mut prev_client_mode = client_mode.lock().unwrap().clone();
 
         while !exit.load(Ordering::Relaxed) {
+            if prev_client_mode != client_mode.lock().unwrap().clone() {
+                prev_client_mode = client_mode.lock().unwrap().clone();
+                current_connection = None;
+                builder_config_version = 0;
+
+                dependencies
+                    .bam_enabled
+                    .store(BamConnectionState::Disconnected as u8, Ordering::Relaxed);
+                std::thread::sleep(WAIT_TO_RECONNECT_DURATION);
+                continue;
+            }
+
+            if client_mode.lock().unwrap().clone() != ClientMode::RakuraiJito {
             let latest_bam_url = bam_url.load_full();
             // Handles a validator being connected to BAM via the registry during runtime.
             if latest_bam_url != configured_bam_url {
@@ -214,6 +236,7 @@ impl BamManager {
                                 dependencies.cluster_info.clone(),
                                 dependencies.batch_sender.clone(),
                                 &mut outbound_receiver,
+                                non_vote_sender.clone(),
                             ) => Some(result),
                             _ = async {
                                 while !should_stop() {
@@ -318,8 +341,11 @@ impl BamManager {
             ) && let Some(builder_config) =
                 connection.get_latest_config_if_changed(&mut builder_config_version)
             {
-                if !Self::apply_builder_config(&builder_config, &dependencies)
-                    && bam_state == BamConnectionState::BlockEngineDrained
+                if !Self::apply_builder_config(
+                    &builder_config,
+                    &dependencies,
+                    *client_mode.lock().unwrap(),
+                ) && bam_state == BamConnectionState::BlockEngineDrained
                 {
                     error!(
                         "BAM initial builder config could not publish a fee snapshot; falling \
@@ -356,6 +382,11 @@ impl BamManager {
 
             // Sleep for a short duration to avoid busy-waiting
             std::thread::sleep(std::time::Duration::from_millis(5));
+            } else {
+                current_connection = None;
+                builder_config_version = 0;
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
         }
 
         drop(current_connection);
@@ -435,8 +466,14 @@ impl BamManager {
         )))
     }
 
-    fn apply_builder_config(config: &ConfigResponse, dependencies: &BamDependencies) -> bool {
-        Self::update_tpu_config(config, &dependencies.bam_tpu_info);
+    fn apply_builder_config(
+        config: &ConfigResponse,
+        dependencies: &BamDependencies,
+        client_mode: ClientMode,
+    ) -> bool {
+        if client_mode == ClientMode::BAMStrictCompliance {
+            Self::update_tpu_config(config, &dependencies.bam_tpu_info);
+        }
         Self::update_shred_socks_config(config, dependencies);
         let block_builder_updated = Self::update_block_engine_key_and_commission(
             config,

@@ -24,6 +24,7 @@ use {
     )
 )]
 #[derive(Clone, PartialEq, Eq, Debug, SchemaWrite, SchemaRead)]
+#[repr(C)]
 pub struct RestartLastVotedForkSlots {
     pub from: Pubkey,
     pub wallclock: u64,
@@ -62,6 +63,7 @@ pub struct RestartHeaviestFork {
 
 #[cfg_attr(feature = "stable-abi", derive(StableAbi, StableAbiSample))]
 #[derive(Clone, Debug, PartialEq, Eq, SchemaWrite, SchemaRead)]
+#[repr(C)]
 enum SlotsOffsets {
     RunLengthEncoding(RunLengthEncoding),
     RawOffsets(RawOffsets),
@@ -75,10 +77,12 @@ struct U16(#[wincode(with = "Leb128Int<u16>")] u16);
 // For example, 110000111 is [2, 4, 3].
 #[cfg_attr(feature = "stable-abi", derive(StableAbi, StableAbiSample))]
 #[derive(Clone, Debug, PartialEq, Eq, SchemaWrite, SchemaRead)]
+#[repr(C)]
 struct RunLengthEncoding(Vec<U16>);
 
 #[cfg_attr(feature = "stable-abi", derive(StableAbi, StableAbiSample))]
 #[derive(Clone, Debug, PartialEq, Eq, SchemaWrite, SchemaRead)]
+#[repr(C)]
 struct RawOffsets(
     // `BitVec` has no `StableAbi` impl; sample a non-empty one (see `sample_bit_vec`).
     #[cfg_attr(

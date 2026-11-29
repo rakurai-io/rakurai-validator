@@ -61,7 +61,7 @@ solana-cli-config = { workspace = true }
 solana-cli-output = { workspace = true }
 solana-clock = { workspace = true }
 solana-commitment-config = { workspace = true }
-solana-core = { workspace = true }
+solana-core = { workspace = true, features = ["jemalloc-stats"] }
 solana-download-utils = { workspace = true }
 solana-epoch-schedule = { workspace = true }
 solana-faucet = { workspace = true }
@@ -113,7 +113,7 @@ assert_cmd = { workspace = true }
 assert_matches = { workspace = true }
 predicates = { workspace = true }
 pretty_assertions = { workspace = true }
-solana-core = { path = "../core", features = ["agave-unstable-api", "dev-context-only-utils"] }
+solana-core = { path = "../core", features = ["agave-unstable-api", "dev-context-only-utils", "jemalloc-stats"] }
 solana-runtime = { path = "../runtime", features = ["agave-unstable-api", "dev-context-only-utils"] }
 solana-time-utils = { workspace = true }
 tempfile = { workspace = true }

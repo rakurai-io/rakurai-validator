@@ -1,0 +1,63 @@
+{
+  "name": "SparkGeyserPlugin",
+  "log_level": "info",
+  "check_version": true,
+  "zmq_auth": {
+    "enabled": true,
+    "allowed_ips": [],
+    "username": null,
+    "password": null
+  },
+  "program_filter_control": {
+    "enabled": true,
+    "addr": "tcp://0.0.0.0:5600",
+    "hwm": 100
+  },
+  "replay_slot_updates": true,
+  "zmq_sockets": {
+    "Slot": {
+      "cluster": {
+        "addr": "PubSub_tcp://0.0.0.0:5550",
+        "hwm": 100
+      }
+    },
+    "AccAndTx": {
+      "cluster": {
+        "addr": "PubSub_tcp://0.0.0.0:5551"
+      }
+    },
+    "Entry": {
+      "cluster": {
+        "addr": "PubSub_tcp://0.0.0.0:5552",
+        "hwm": 3000
+      }
+    },
+    "Account": {
+      "cluster": {
+        "addr": "PubSub_tcp://0.0.0.0:5554"
+      }
+    },
+    "BlockMeta": {
+      "cluster": {
+        "addr": "PubSub_tcp://0.0.0.0:5555",
+        "hwm": 100
+      }
+    },
+    "Transaction": {
+      "cluster": {
+        "addr": "PubSub_tcp://0.0.0.0:5556"
+      }
+    },
+    "BankCleared": {
+      "cluster": {
+        "addr": "PubSub_tcp://0.0.0.0:5553"
+      }
+    },
+    "BlockFooter": {
+      "cluster": {
+        "addr": "PubSub_tcp://0.0.0.0:5557"
+      }
+    }
+  },
+  "libpath": "./libspark_geyser_plugin-4_5_0.so"
+}

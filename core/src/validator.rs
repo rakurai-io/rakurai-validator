@@ -1,12 +1,13 @@
 //! The `validator` module hosts all the validator microservices.
 
+use crate::banking_stage::{RakuraiConfig, reward_distributor::RewardDistributionConfig};
 pub use solana_perf::report_target_features;
 use {
     crate::{
         admin_rpc_post_init::{AdminRpcRequestMetadataPostInit, KeyUpdaterType, KeyUpdaters},
-        banking_channels::Channels,
+        banking_trace::{self, BankingTracer, TraceError},
         banking_stage::{
-            BankingStage, transaction_scheduler::scheduler_controller::SchedulerConfig,
+            BankingStage, RakuraiMode, transaction_scheduler::scheduler_controller::SchedulerConfig,
         },
         block_creation_loop::{BlockCreationLoop, BlockCreationLoopConfig, ReplayHighestFrozen},
         cluster_info_vote_listener::VoteTracker,
@@ -17,10 +18,14 @@ use {
             verify_blockstore_root_with_vote_history,
         },
         forwarding_stage::ForwardingClientConfig,
+        gui::{Gui, GuiContext, gui_bank_tile_count},
         multicast_shred_check_service::{
             MulticastShredCheckService, multicast_shred_addresses_for_cluster,
         },
-        proxy::{block_engine_stage::BlockEngineConfig, relayer_stage::RelayerConfig},
+        proxy::{
+            block_engine_stage::{BlockEngineConfig, BlockEngineEntry},
+            relayer_stage::RelayerConfig,
+        },
         repair::{
             self, repair_handler::RepairHandlerType, serve_repair_service::ServeRepairService,
         },
@@ -168,7 +173,7 @@ use {
         borrow::Cow,
         cmp,
         collections::{HashMap, HashSet},
-        net::{Ipv4Addr, SocketAddr, SocketAddrV4},
+        net::{IpAddr, Ipv4Addr, SocketAddr, SocketAddrV4},
         num::{NonZeroU64, NonZeroUsize},
         path::{Path, PathBuf},
         str::FromStr,
@@ -189,7 +194,27 @@ use {
 const MAX_COMPLETED_DATA_SETS_IN_CHANNEL: usize = 100_000;
 const WAIT_FOR_SUPERMAJORITY_THRESHOLD_PERCENT: u64 = 80;
 
-#[derive(Clone, EnumCount, EnumIter, EnumString, VariantNames, Default, IntoStaticStr, Display)]
+#[derive(
+    Default, Clone, EnumString, VariantNames, IntoStaticStr, Display, EnumIter, PartialEq, Eq, Copy,
+)]
+#[strum(serialize_all = "kebab-case")]
+pub enum ClientMode {
+    #[default]
+    RakuraiJito,
+    BAMStrictCompliance,
+    RakuraiBAM,
+}
+
+impl ClientMode {
+    pub const fn cli_names() -> &'static [&'static str] {
+        Self::VARIANTS
+    }
+
+    pub fn cli_message() -> &'static str {
+        "Select the client mode for validator"
+    }
+}
+#[derive(Clone, EnumCount, EnumIter, VariantNames, EnumString, Default, IntoStaticStr, Display)]
 #[strum(serialize_all = "kebab-case")]
 pub enum BlockVerificationMethod {
     #[default]
@@ -402,6 +427,7 @@ pub struct ValidatorConfig {
     pub block_production_scheduler_config: SchedulerConfig,
     pub enable_block_production_forwarding: bool,
     pub enable_scheduler_bindings: bool,
+    pub banking_trace_dir_byte_limit: banking_trace::DirByteLimit,
     pub generator_config: Option<GeneratorConfig>,
     pub use_snapshot_archives_at_startup: UseSnapshotArchivesAtStartup,
     pub unified_scheduler_handler_threads: Option<usize>,
@@ -419,6 +445,8 @@ pub struct ValidatorConfig {
     // jito configuration
     pub relayer_config: Arc<ArcSwap<RelayerConfig>>,
     pub block_engine_config: Arc<ArcSwap<BlockEngineConfig>>,
+    pub secondary_block_engine_entries: Arc<ArcSwap<Vec<BlockEngineEntry>>>,
+    pub block_engine_uuid_blocklist: Arc<ArcSwap<Vec<String>>>,
     /// Configured external receivers for this validator's own broadcast path.
     pub shred_receiver_addresses: Arc<ArcSwap<ShredReceiverAddresses>>,
     /// Configured external receivers for TVU retransmit-stage shreds.
@@ -430,6 +458,25 @@ pub struct ValidatorConfig {
     pub bam_url: Arc<ArcSwap<Option<String>>>,
     /// Skips automatic multicast route detection and multicast receiver updates.
     pub disable_multicast_shred_check: bool,
+    pub reward_distribution_config: RewardDistributionConfig,
+    pub rakurai_config: Arc<RwLock<RakuraiConfig>>,
+    pub target_slot_adjustment_ms: u64,
+    pub tx_io_check: Option<String>,
+    pub oms_connector: bool,
+    pub client_mode: Arc<Mutex<ClientMode>>,
+    pub reset_rakurai: Arc<AtomicBool>,
+    /// When true (default), emit per-bundle lifecycle datapoints at end of leader turn.
+    /// When false, clear tracked stats only (no dump).
+    pub bundle_lifecycle_dump_enabled: Arc<AtomicBool>,
+    pub scheduling_strategy: Option<crate::banking_stage::SchedlingStrategy>,
+    pub postpack_confirmation_active_entries:
+        crate::banking_stage::PostPackConfirmationActiveEntries,
+    pub post_pack_confirmation_uuid_blocklist:
+        crate::banking_stage::PostPackConfirmationUuidBlocklist,
+    pub enable_gui: bool,
+    pub gui_listen_addr: String,
+    pub gui_max_websocket_connections: usize,
+    pub gui_ip_whitelist: Arc<RwLock<HashSet<IpAddr>>>,
 }
 
 impl ValidatorConfig {
@@ -497,6 +544,7 @@ impl ValidatorConfig {
             // enable forwarding by default for tests
             enable_block_production_forwarding: true,
             enable_scheduler_bindings: false,
+            banking_trace_dir_byte_limit: 0,
             generator_config: None,
             use_snapshot_archives_at_startup: UseSnapshotArchivesAtStartup::default(),
             unified_scheduler_handler_threads: None,
@@ -514,12 +562,49 @@ impl ValidatorConfig {
             snapshot_packager_niceness_adj: 0,
             relayer_config: Arc::default(),
             block_engine_config: Arc::default(),
+            secondary_block_engine_entries: Arc::new(ArcSwap::from_pointee(vec![])),
+            block_engine_uuid_blocklist: Arc::new(ArcSwap::from_pointee(vec![])),
             shred_receiver_addresses: Arc::default(),
             shred_retransmit_receiver_addresses: Arc::default(),
             multicast_receiver_address: Arc::default(),
             tip_manager_config: TipManagerConfig::default(),
             bam_url: Arc::default(),
             disable_multicast_shred_check: false,
+            reward_distribution_config: RewardDistributionConfig::default(),
+            rakurai_config: Arc::new(RwLock::new(RakuraiConfig {
+                rs_mode: RakuraiMode::Mode1,
+                rs_cfg_d1: 40,
+                rs_cfg_ct1: 5,
+                rs_cfg_nd1: 23,
+                rs_cfg_ff1: 1.5,
+                rs_cfg_ft1: 400,
+                rs_cfg_tf1: 1.077,
+                rs_cfg_ntft: 500,
+                rs_cfg_nm: 1,
+                rs_cfg_fp: 0,
+                rs_cfg_od: 1,
+                rs_cfg_sd: 3,
+                rs_cfg_se: 1,
+                rs_cfg_dd: 1,
+                rs_cfg_cw: 0,
+            })),
+            target_slot_adjustment_ms: 0,
+            tx_io_check: None,
+            oms_connector: false,
+            client_mode: Arc::new(Mutex::new(ClientMode::default())),
+            reset_rakurai: Arc::new(AtomicBool::new(false)),
+            bundle_lifecycle_dump_enabled: Arc::new(AtomicBool::new(true)),
+            scheduling_strategy: None,
+            postpack_confirmation_active_entries: Arc::new(arc_swap::ArcSwap::from_pointee(
+                crate::banking_stage::PostPackConfirmationConfigStatus::default(),
+            )),
+            post_pack_confirmation_uuid_blocklist: Arc::new(arc_swap::ArcSwap::from_pointee(
+                Vec::new(),
+            )),
+            enable_gui: false,
+            gui_listen_addr: "127.0.0.1:8765".to_string(),
+            gui_max_websocket_connections: 5,
+            gui_ip_whitelist: Arc::new(RwLock::new(HashSet::from([IpAddr::from([127, 0, 0, 1])]))),
         }
     }
 
@@ -764,6 +849,7 @@ pub struct Validator {
     // We don't wait for its JoinHandle here because ownership and shutdown
     // are managed elsewhere. This variable is intentionally unused.
     _tpu_client_next_runtime: Option<TokioRuntime>,
+    gui_service: Gui,
 }
 
 impl Validator {
@@ -1171,6 +1257,7 @@ impl Validator {
                 &leader_schedule_cache,
                 &genesis_config.poh_config,
                 exit.clone(),
+                config.target_slot_adjustment_ms * 1_000_000,
             )
         };
         let (record_sender, record_receiver) = record_channels(transaction_status_sender.is_some());
@@ -1181,7 +1268,21 @@ impl Validator {
             BankForksControllerHandle::new();
         let bank_forks_controller = Arc::new(bank_forks_controller);
 
-        let banking_channels = Channels::new();
+        let (banking_tracer, tracer_thread) =
+            BankingTracer::new((config.banking_trace_dir_byte_limit > 0).then_some((
+                &blockstore.banking_trace_path(),
+                exit.clone(),
+                config.banking_trace_dir_byte_limit,
+            )))?;
+        if banking_tracer.is_enabled() {
+            info!(
+                "Enabled banking trace (dir_byte_limit: {})",
+                config.banking_trace_dir_byte_limit
+            );
+        } else {
+            info!("Disabled banking trace");
+        }
+        let banking_channels = banking_tracer.create_channels();
 
         // This threshold is the size above which jemalloc will allocate straight from the kernel
         // instead of the arena. The default is 8MB, which is not good for us since accounts can be
@@ -1600,6 +1701,48 @@ impl Validator {
             (None, None, None, None, None, None)
         };
 
+        let (
+            gui_core_metrics_sender,
+            gui_core_metrics_receiver,
+            gui_streamer_metrics_sender,
+            gui_streamer_metrics_receiver,
+            gui_txn_event_sender,
+            gui_txn_event_receiver,
+        ) = if config.enable_gui {
+            let (gui_core_metrics_sender, gui_core_metrics_receiver) = bounded(4096);
+            let (gui_streamer_metrics_sender, gui_streamer_metrics_receiver) = bounded(4096);
+            let (gui_txn_event_sender, gui_txn_event_receiver) = bounded(65_536);
+            (
+                Some(gui_core_metrics_sender),
+                Some(gui_core_metrics_receiver),
+                Some(gui_streamer_metrics_sender),
+                Some(gui_streamer_metrics_receiver),
+                Some(gui_txn_event_sender),
+                Some(gui_txn_event_receiver),
+            )
+        } else {
+            (None, None, None, None, None, None)
+        };
+
+        let shared_leader_state = poh_recorder.read().unwrap().shared_leader_state();
+        let gui_context = GuiContext {
+            identity: Arc::new(arc_swap::ArcSwap::from_pointee(cluster_info.id())),
+            bank_forks: bank_forks.clone(),
+            bank_tile_count: gui_bank_tile_count(config.block_production_num_workers.get()),
+        };
+        let gui_service = Gui::new(
+            gui_core_metrics_receiver,
+            gui_streamer_metrics_receiver,
+            gui_txn_event_receiver,
+            shared_leader_state,
+            gui_context,
+            exit.clone(),
+            &config.gui_listen_addr,
+            config.gui_max_websocket_connections,
+            config.gui_ip_whitelist.clone(),
+            Some(key_notifiers.clone()),
+        );
+
         let gossip_service = GossipService::new(
             &cluster_info,
             Some(epoch_specs),
@@ -1658,6 +1801,7 @@ impl Validator {
             poh_service_message_receiver,
             migration_status.clone(),
             record_receiver_sender,
+            config.target_slot_adjustment_ms * 1_000_000,
         );
 
         let replay_highest_frozen = Arc::new(ReplayHighestFrozen::default());
@@ -1683,6 +1827,7 @@ impl Validator {
             poh_recorder: poh_recorder.clone(),
             leader_schedule_cache: leader_schedule_cache.clone(),
             rpc_subscriptions: rpc_subscriptions.clone(),
+            banking_tracer: banking_tracer.clone(),
             slot_status_notifier: slot_status_notifier.clone(),
             entry_notification_sender: entry_notification_sender.clone(),
             transaction_status_sender: transaction_status_sender.clone(),
@@ -1805,6 +1950,7 @@ impl Validator {
             block_metadata_notifier,
             config.wait_to_vote_slot,
             Some(snapshot_controller.clone()),
+            banking_tracer,
             outstanding_repair_requests.clone(),
             cluster_slots,
             slot_status_notifier,
@@ -1889,6 +2035,7 @@ impl Validator {
             &staked_nodes,
             config.staked_nodes_overrides.clone(),
             banking_channels,
+            tracer_thread,
             tpu_quic_server_config,
             tpu_fwd_quic_server_config,
             vote_quic_server_config,
@@ -1912,6 +2059,8 @@ impl Validator {
             cancel,
             votor_event_sender.clone(),
             config.block_engine_config.clone(),
+            config.secondary_block_engine_entries.clone(),
+            config.block_engine_uuid_blocklist.clone(),
             config.relayer_config.clone(),
             config.tip_manager_config.clone(),
             shredstream_receiver_address,
@@ -1919,6 +2068,20 @@ impl Validator {
             bam_shred_receiver_addresses,
             config.multicast_receiver_address.clone(),
             config.bam_url.clone(),
+            config.reward_distribution_config.clone(),
+            config.rakurai_config.clone(),
+            config.tx_io_check.clone(),
+            config.oms_connector,
+            config.client_mode.clone(),
+            config.reset_rakurai.clone(),
+            config.bundle_lifecycle_dump_enabled.clone(),
+            *vote_account,
+            config.scheduling_strategy,
+            config.postpack_confirmation_active_entries.clone(),
+            config.post_pack_confirmation_uuid_blocklist.clone(),
+            gui_core_metrics_sender.clone(),
+            gui_streamer_metrics_sender.clone(),
+            gui_txn_event_sender.clone(),
         );
 
         datapoint_info!(
@@ -1954,9 +2117,12 @@ impl Validator {
             blockstore: blockstore.clone(),
             votor_event_sender,
             block_engine_config: config.block_engine_config.clone(),
+            secondary_block_engine_entries: config.secondary_block_engine_entries.clone(),
+            block_engine_uuid_blocklist: config.block_engine_uuid_blocklist.clone(),
             relayer_config: config.relayer_config.clone(),
             shred_receiver_addresses: config.shred_receiver_addresses.clone(),
             shred_retransmit_receiver_addresses: config.shred_retransmit_receiver_addresses.clone(),
+            gui_ip_whitelist: config.gui_ip_whitelist.clone(),
         });
 
         let multicast_shred_check_services = (!config.disable_multicast_shred_check)
@@ -2011,6 +2177,7 @@ impl Validator {
             accounts_background_service,
             xdp_transmitter,
             _tpu_client_next_runtime: tpu_client_next_runtime,
+            gui_service,
         })
     }
 
@@ -2160,6 +2327,7 @@ impl Validator {
             .expect("snapshot_packager_service");
 
         self.gossip_service.join().expect("gossip_service");
+        self.gui_service.join().expect("gui_service");
         self.serve_repair_service
             .join()
             .expect("serve_repair_service");
@@ -3196,6 +3364,9 @@ pub enum ValidatorError {
 
     #[error("shred version mismatch: actual {actual}, expected {expected}")]
     ShredVersionMismatch { actual: u16, expected: u16 },
+
+    #[error(transparent)]
+    TraceError(#[from] TraceError),
 }
 
 // Return if the validator waited on other nodes to start. In this case
