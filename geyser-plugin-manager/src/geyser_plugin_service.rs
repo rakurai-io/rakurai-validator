@@ -112,6 +112,9 @@ impl GeyserPluginService {
             plugin_manager.load().entry_notifications_enabled()
                 || plugin_manager.load().block_footer_notifications_enabled()
                 || geyser_plugin_always_enabled;
+        let slot_leader_notifications_enabled =
+            plugin_manager.load().slot_leader_notifications_enabled()
+                || geyser_plugin_always_enabled;
 
         let accounts_update_notifier: Option<AccountsUpdateNotifier> =
             if account_data_notifications_enabled {
@@ -157,8 +160,12 @@ impl GeyserPluginService {
             || transaction_notifications_enabled
             || deshred_transaction_notifications_enabled
             || entry_or_block_footer_notifications_enabled
+            || slot_leader_notifications_enabled
         {
-            let slot_status_notifier = SlotStatusNotifierImpl::new(plugin_manager.clone());
+            let slot_status_notifier = SlotStatusNotifierImpl::new(
+                plugin_manager.clone(),
+                slot_leader_notifications_enabled,
+            );
             let slot_status_notifier = Arc::new(RwLock::new(slot_status_notifier));
             (
                 Some(SlotStatusObserver::new(

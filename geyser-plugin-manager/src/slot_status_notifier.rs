@@ -1,12 +1,20 @@
 use {
     agave_geyser_plugin_host::GeyserPluginHost,
-    agave_geyser_plugin_interface::geyser_plugin_interface::SlotStatus, arc_swap::ArcSwap, log::*,
-    solana_clock::Slot, solana_rpc::slot_status_notifier::SlotStatusNotifierInterface,
-    solana_runtime::bank::BankId, std::sync::Arc,
+    agave_geyser_plugin_interface::geyser_plugin_interface::{
+        ReplicaSlotLeaderInfo, ReplicaSlotLeaderInfoVersions, SlotStatus,
+    },
+    arc_swap::ArcSwap,
+    log::*,
+    solana_clock::Slot,
+    solana_pubkey::Pubkey,
+    solana_rpc::slot_status_notifier::SlotStatusNotifierInterface,
+    solana_runtime::bank::BankId,
+    std::sync::Arc,
 };
 
 pub struct SlotStatusNotifierImpl {
     plugin_manager: Arc<ArcSwap<GeyserPluginHost>>,
+    slot_leader_notifications_enabled: bool,
 }
 
 impl SlotStatusNotifierInterface for SlotStatusNotifierImpl {
@@ -37,11 +45,57 @@ impl SlotStatusNotifierInterface for SlotStatusNotifierImpl {
     fn notify_dead_bank(&self, slot: Slot, parent: Slot, bank_id: BankId, error: String) {
         self.notify_bank_status(slot, Some(parent), SlotStatus::Dead(error), bank_id);
     }
+
+    fn notify_slot_leader(&self, slot: Slot, leader_pubkey: &Pubkey, my_leader_slot: bool) {
+        if !self.slot_leader_notifications_enabled {
+            return;
+        }
+
+        let plugin_manager = self.plugin_manager.load();
+        if plugin_manager.plugins().next().is_none() {
+            return;
+        }
+
+        let info = ReplicaSlotLeaderInfo {
+            slot,
+            leader_pubkey: leader_pubkey.as_ref(),
+            my_leader_slot,
+        };
+
+        for plugin in plugin_manager.plugins() {
+            if !plugin.slot_leader_notifications_enabled() {
+                continue;
+            }
+            match plugin.notify_slot_leader(ReplicaSlotLeaderInfoVersions::V0_0_1(&info)) {
+                Err(err) => {
+                    error!(
+                        "Failed to notify slot leader at slot {}, error: {} to plugin {}",
+                        slot,
+                        err,
+                        plugin.name()
+                    )
+                }
+                Ok(_) => {
+                    trace!(
+                        "Successfully notified slot leader at slot {} to plugin {}",
+                        slot,
+                        plugin.name()
+                    );
+                }
+            }
+        }
+    }
 }
 
 impl SlotStatusNotifierImpl {
-    pub fn new(plugin_manager: Arc<ArcSwap<GeyserPluginHost>>) -> Self {
-        Self { plugin_manager }
+    pub fn new(
+        plugin_manager: Arc<ArcSwap<GeyserPluginHost>>,
+        slot_leader_notifications_enabled: bool,
+    ) -> Self {
+        Self {
+            plugin_manager,
+            slot_leader_notifications_enabled,
+        }
     }
 
     pub fn notify_slot_status(&self, slot: Slot, parent: Option<Slot>, slot_status: SlotStatus) {
@@ -113,16 +167,20 @@ mod tests {
         agave_geyser_plugin_interface::geyser_plugin_interface::{GeyserPlugin, Result},
         arc_swap::ArcSwap,
         libloading::Library,
+        solana_pubkey::Pubkey,
         std::sync::{Arc, Mutex},
     };
 
     type SlotStatusUpdate = (Slot, Option<Slot>, SlotStatus, u64);
     type SlotUpdate = (Slot, Option<Slot>, SlotStatus);
+    type SlotLeaderUpdate = (Slot, Pubkey, bool);
 
     #[derive(Debug, Default)]
     struct TestSlotStatusPlugin {
         updates: Arc<Mutex<Vec<SlotStatusUpdate>>>,
         slot_updates: Arc<Mutex<Vec<SlotUpdate>>>,
+        slot_leader_updates: Arc<Mutex<Vec<SlotLeaderUpdate>>>,
+        slot_leader_enabled: bool,
     }
 
     impl GeyserPlugin for TestSlotStatusPlugin {
@@ -156,6 +214,20 @@ mod tests {
                 .push((slot, parent, status.clone(), bank_id));
             Ok(())
         }
+
+        fn notify_slot_leader(&self, info: ReplicaSlotLeaderInfoVersions) -> Result<()> {
+            let ReplicaSlotLeaderInfoVersions::V0_0_1(info) = info;
+            self.slot_leader_updates.lock().unwrap().push((
+                info.slot,
+                Pubkey::try_from(info.leader_pubkey).unwrap(),
+                info.my_leader_slot,
+            ));
+            Ok(())
+        }
+
+        fn slot_leader_notifications_enabled(&self) -> bool {
+            self.slot_leader_enabled
+        }
     }
 
     fn loaded_test_plugin(plugin: impl GeyserPlugin + 'static) -> Arc<LoadedGeyserPlugin> {
@@ -175,7 +247,7 @@ mod tests {
                 ..TestSlotStatusPlugin::default()
             })],
         ))));
-        SlotStatusNotifierImpl::new(plugin_manager)
+        SlotStatusNotifierImpl::new(plugin_manager, false)
     }
 
     #[test]
@@ -203,7 +275,8 @@ mod tests {
                 slot_updates: Arc::clone(&updates),
                 ..TestSlotStatusPlugin::default()
             })]);
-        let notifier = SlotStatusNotifierImpl::new(Arc::new(ArcSwap::from_pointee(manager)));
+        let notifier =
+            SlotStatusNotifierImpl::new(Arc::new(ArcSwap::from_pointee(manager)), false);
         notifier.notify_first_shred_received(42);
         notifier.notify_completed(42);
         assert_eq!(
@@ -214,6 +287,25 @@ mod tests {
             ]
         );
     }
+
+    #[test]
+    fn test_notify_slot_leader() {
+        let updates = Arc::new(Mutex::new(Vec::new()));
+        let leader_pubkey = Pubkey::new_unique();
+        let manager =
+            GeyserPluginHost::from_plugins(vec![loaded_test_plugin(TestSlotStatusPlugin {
+                slot_leader_updates: Arc::clone(&updates),
+                slot_leader_enabled: true,
+                ..TestSlotStatusPlugin::default()
+            })]);
+        let notifier =
+            SlotStatusNotifierImpl::new(Arc::new(ArcSwap::from_pointee(manager)), true);
+
+        notifier.notify_slot_leader(42, &leader_pubkey, true);
+
+        assert_eq!(*updates.lock().unwrap(), [(42, leader_pubkey, true)]);
+    }
+
     #[test]
     fn test_dead_status_identifies_each_bank_at_the_same_slot() {
         let updates = Arc::new(Mutex::new(Vec::new()));
@@ -222,8 +314,10 @@ mod tests {
             GeyserPluginHost::from_plugins(vec![loaded_test_plugin(TestSlotStatusPlugin {
                 updates: Arc::clone(&updates),
                 slot_updates: Arc::clone(&slot_updates),
+                ..TestSlotStatusPlugin::default()
             })]);
-        let notifier = SlotStatusNotifierImpl::new(Arc::new(ArcSwap::from_pointee(manager)));
+        let notifier =
+            SlotStatusNotifierImpl::new(Arc::new(ArcSwap::from_pointee(manager)), false);
 
         let slot = 43;
         let parent = 42;
@@ -274,7 +368,8 @@ mod tests {
         let manager = GeyserPluginHost::from_plugins(vec![loaded_test_plugin(
             LegacySlotStatusPlugin(Arc::clone(&updates)),
         )]);
-        let notifier = SlotStatusNotifierImpl::new(Arc::new(ArcSwap::from_pointee(manager)));
+        let notifier =
+            SlotStatusNotifierImpl::new(Arc::new(ArcSwap::from_pointee(manager)), false);
 
         let slot = 43;
         let parent = 42;

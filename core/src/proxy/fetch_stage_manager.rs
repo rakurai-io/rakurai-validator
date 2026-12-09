@@ -1,7 +1,10 @@
 use {
+    crate::gui::GuiCoreMetrics,
     crate::{bam_dependencies::BamConnectionState, proxy::HeartbeatEvent},
     arc_swap::ArcSwap,
-    crossbeam_channel::{Receiver, RecvError, TrySendError, select, tick},
+    crossbeam_channel::{Receiver, RecvError, Sender, TrySendError, select, tick},
+    log::{error, info, warn},
+    serde::Deserialize,
     solana_gossip::{
         cluster_info::ClusterInfo,
         contact_info::{self, Protocol},
@@ -9,9 +12,14 @@ use {
     solana_perf::packet::PacketBatch,
     solana_streamer::streamer::ChannelSend,
     std::{
-        net::SocketAddr,
+        collections::HashSet,
+        env,
+        fs::File,
+        io::Read,
+        net::{IpAddr, SocketAddr},
+        path::{Path, PathBuf},
         sync::{
-            Arc,
+            Arc, RwLock,
             atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering},
         },
         thread::{self, Builder, JoinHandle},
@@ -31,6 +39,9 @@ const RELAYER_TPU_ENABLE_DELAY: Duration = Duration::from_secs(60);
 /// How often to log metrics
 const METRICS_INTERVAL: Duration = Duration::from_secs(1);
 const TPU_REPORT_INTERVAL: Duration = Duration::from_secs(1);
+const CONFIG_RELOAD_INTERVAL: Duration = Duration::from_secs(1800); // Reload config every 30 minutes
+const DEFAULT_QUIC_CONFIG_PATH: &str = "../quic_config.json";
+const QUIC_CONFIG_PATH_ENV: &str = "QUIC_CONFIG_PATH";
 
 /// Sends TPU packets to sigverify while this validator advertises its own TPU, and drops them
 /// while a relayer or BAM TPU is advertised. FetchStageManager decides which.
@@ -41,6 +52,10 @@ pub struct TpuPacketSender {
     packets_forwarded: Arc<AtomicU64>,
     /// Packets that reached our own TPU while the relayer or BAM TPU was advertised.
     packets_dropped: Arc<AtomicU64>,
+    /// Source IPs from quic_config.json whose packets bypass the rakurai packet delay.
+    /// Loaded and periodically reloaded by FetchStageManager; shared by all clones.
+    quic_config: Arc<RwLock<HashSet<IpAddr>>>,
+    gui_core_metrics_sender: Option<Sender<GuiCoreMetrics>>,
 }
 
 impl TpuPacketSender {
@@ -50,17 +65,47 @@ impl TpuPacketSender {
             forward: Arc::new(AtomicBool::new(true)),
             packets_forwarded: Arc::new(AtomicU64::new(0)),
             packets_dropped: Arc::new(AtomicU64::new(0)),
+            quic_config: Arc::new(RwLock::new(HashSet::new())),
+            gui_core_metrics_sender: None,
         }
+    }
+
+    pub fn with_gui_core_metrics_sender(
+        mut self,
+        gui_core_metrics_sender: Option<Sender<GuiCoreMetrics>>,
+    ) -> Self {
+        self.gui_core_metrics_sender = gui_core_metrics_sender;
+        self
     }
 }
 
 impl ChannelSend<PacketBatch> for TpuPacketSender {
-    fn try_send(&self, batch: PacketBatch) -> Result<(), TrySendError<PacketBatch>> {
+    fn try_send(&self, mut batch: PacketBatch) -> Result<(), TrySendError<PacketBatch>> {
         let num_packets = batch.len() as u64;
         if !self.forward.load(Ordering::Relaxed) {
             self.packets_dropped
                 .fetch_add(num_packets, Ordering::Relaxed);
+            if let Some(gui_core_metrics_sender) = &self.gui_core_metrics_sender {
+                if let Err(err) = gui_core_metrics_sender
+                    .try_send(GuiCoreMetrics::FetchStageManagerForwardDropped(1))
+                {
+                    warn!("failed to send FetchStageManagerForwardDropped gui metrics: {err}");
+                }
+            }
             return Ok(());
+        }
+        {
+            let config = self.quic_config.read().unwrap();
+            if !config.is_empty() {
+                for packet in batch.iter_mut() {
+                    if FetchStageManager::is_ip_in_quic_config(
+                        packet.meta().socket_addr().ip(),
+                        &config,
+                    ) {
+                        packet.meta_mut().bypass_delay(true);
+                    }
+                }
+            }
         }
         self.sender.try_send(batch)?;
         self.packets_forwarded
@@ -93,6 +138,7 @@ impl FetchStageManager {
         bam_enabled: Arc<AtomicU8>,
         my_fallback_contact_info: contact_info::ContactInfo,
         bam_tpu_info: Arc<ArcSwap<Option<(SocketAddr, SocketAddr)>>>,
+        gui_core_metrics_sender: Option<Sender<GuiCoreMetrics>>,
     ) -> Self {
         let t_hdl = Self::start(
             cluster_info,
@@ -102,6 +148,7 @@ impl FetchStageManager {
             bam_enabled,
             my_fallback_contact_info,
             bam_tpu_info,
+            gui_core_metrics_sender,
         );
 
         Self { t_hdl }
@@ -115,7 +162,10 @@ impl FetchStageManager {
         bam_enabled: Arc<AtomicU8>,
         my_fallback_contact_info: contact_info::ContactInfo,
         bam_tpu_info: Arc<ArcSwap<Option<(SocketAddr, SocketAddr)>>>,
+        _gui_core_metrics_sender: Option<Sender<GuiCoreMetrics>>,
     ) -> JoinHandle<()> {
+        // Shared with every TpuPacketSender clone; reloaded below from quic_config.json.
+        let quic_config = tpu_packet_sender.quic_config.clone();
         Builder::new()
             .name("fetch-stage-manager".into())
             .spawn(move || {
@@ -139,6 +189,15 @@ impl FetchStageManager {
                 let state_machine_tick = tick(STATE_MACHINE_TICK);
                 let metrics_tick = tick(METRICS_INTERVAL);
 
+                // Get config path from environment variable or use default
+                let config_path = Self::get_quic_config_path();
+                info!("Using QUIC config path: {}", config_path.display());
+
+                // Initialize quic config
+                *quic_config.write().unwrap() = Self::load_quic_config(&config_path);
+                let config_path_arc = Arc::new(config_path);
+                let config_reload_tick = tick(CONFIG_RELOAD_INTERVAL);
+
                 // Run the semi-eternal loop
                 while !exit.load(Ordering::Relaxed) {
                     let all_good = select! {
@@ -151,6 +210,14 @@ impl FetchStageManager {
                             tpu_state_machine.handle_metrics_tick();
                             true
                         },
+                        recv(config_reload_tick) -> _ => {
+                            // Reload quic config file
+                            let new_config = Self::load_quic_config(&config_path_arc);
+                            let mut config = quic_config.write().unwrap();
+                            *config = new_config;
+                            debug!("Reloaded quic config file from {}", config_path_arc.display());
+                            true
+                        }
                     };
                     if !all_good {
                         datapoint_warn!("fetch_stage_manager-shutdown", ("stop", 1, i64));
@@ -163,6 +230,87 @@ impl FetchStageManager {
 
     pub fn join(self) -> thread::Result<()> {
         self.t_hdl.join()
+    }
+
+    /// Gets the QUIC config path from environment variable or returns default
+    fn get_quic_config_path() -> PathBuf {
+        env::var(QUIC_CONFIG_PATH_ENV)
+            .map(PathBuf::from)
+            .unwrap_or_else(|_| PathBuf::from(DEFAULT_QUIC_CONFIG_PATH))
+    }
+
+    /// Loads quic_config.json file
+    fn load_quic_config(config_path: &Path) -> HashSet<IpAddr> {
+        if !config_path.exists() {
+            warn!("Config file {} not found", config_path.display());
+            return HashSet::new();
+        }
+
+        match File::open(config_path) {
+            Ok(mut file) => {
+                let mut contents = String::new();
+                match file.read_to_string(&mut contents) {
+                    Ok(_) => match serde_json::from_str::<QuicConfig>(&contents) {
+                        Ok(config_json) => {
+                            let total_ips = config_json.quic_config.len();
+                            let mut config = HashSet::new();
+                            for ip_str in &config_json.quic_config {
+                                match ip_str.parse::<IpAddr>() {
+                                    Ok(ip) => {
+                                        config.insert(ip);
+                                    }
+                                    Err(e) => {
+                                        warn!("Failed to parse IP address '{}': {}", ip_str, e);
+                                    }
+                                }
+                            }
+                            if config.is_empty() && total_ips > 0 {
+                                warn!(
+                                    "No valid IP addresses found in config file {}",
+                                    config_path.display()
+                                );
+                            } else {
+                                info!(
+                                    "Loaded {} IP addresses from config file {}",
+                                    config.len(),
+                                    config_path.display()
+                                );
+                            }
+                            config
+                        }
+                        Err(e) => {
+                            warn!(
+                                "Failed to parse config file {}: {}",
+                                config_path.display(),
+                                e
+                            );
+                            HashSet::new()
+                        }
+                    },
+                    Err(e) => {
+                        warn!(
+                            "Failed to read config file {}: {}",
+                            config_path.display(),
+                            e
+                        );
+                        HashSet::new()
+                    }
+                }
+            }
+            Err(e) => {
+                warn!(
+                    "Failed to open config file {}: {}",
+                    config_path.display(),
+                    e
+                );
+                HashSet::new()
+            }
+        }
+    }
+
+    /// Checks if an IP address is in the quic config
+    pub fn is_ip_in_quic_config(ip: IpAddr, config: &HashSet<IpAddr>) -> bool {
+        config.contains(&ip)
     }
 }
 
@@ -342,7 +490,7 @@ impl FetchStageTpuStateMachine {
         let state_changed = prev_state != self.current_tpu_state;
         let report_due = Instant::now().duration_since(self.last_tpu_report) >= TPU_REPORT_INTERVAL;
 
-        let mut succeeded = true;
+        let mut succeeded: bool = true;
 
         // Update gossip if the state changed
         if state_changed {
@@ -459,6 +607,12 @@ impl FetchStageTpuStateMachine {
 
         true
     }
+}
+
+/// Configuration structure for quic_config.json
+#[derive(Deserialize)]
+struct QuicConfig {
+    quic_config: Vec<String>,
 }
 
 #[cfg(test)]

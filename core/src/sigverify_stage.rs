@@ -6,6 +6,8 @@
 use {
     crate::{
         banking_channels::BankingPacketSender,
+        banking_stage::scheduler_update_notifier::P2cUpdateSender,
+        gui::{GuiCoreMetrics, GuiSigVerifierStats},
         sigverify::{SigVerifyWorkerPool, SigVerifyWorkerState, SigVerifyWorkerStats},
     },
     agave_banking_stage_ingress_types::{BankingPacketBatch, SchedulerPriorityFloor},
@@ -62,10 +64,27 @@ struct ServicerState {
 impl SigVerifierStats {
     const REPORT_INTERVAL: Duration = Duration::from_secs(2);
 
-    fn maybe_report_and_reset(&mut self, name: &'static str) {
+    fn maybe_report_and_reset(
+        &mut self,
+        name: &'static str,
+        gui_core_metrics_sender: Option<&Sender<GuiCoreMetrics>>,
+    ) {
         // No need to report a datapoint if no batches/packets received
         if self.total_batches.load(Ordering::Relaxed) == 0 {
             return;
+        }
+
+        if let Some(gui_core_metrics_sender) = gui_core_metrics_sender {
+            if let Err(err) =
+                gui_core_metrics_sender.try_send(GuiCoreMetrics::SigVerify(GuiSigVerifierStats {
+                    total_packets: self.total_packets.load(Ordering::Relaxed) as u64,
+                    total_dedup: self.total_dedup.load(Ordering::Relaxed) as u64,
+                    total_valid_packets: self.total_valid_packets.load(Ordering::Relaxed) as u64,
+                    eviction_drops: self.eviction_drops.load(Ordering::Relaxed) as u64,
+                }))
+            {
+                warn!("failed to send SigVerify gui metrics: {err}");
+            }
         }
 
         datapoint_info!(
@@ -140,6 +159,9 @@ impl SigVerifyStage {
         forward_non_votes: bool,
         sharable_banks: SharableBanks,
         scheduler_priority_floor: Option<Arc<SchedulerPriorityFloor>>,
+        input_tx_signature_sender: Option<(Sender<String>, Arc<AtomicBool>)>,
+        gui_core_metrics_sender: Option<Sender<GuiCoreMetrics>>,
+        p2c_update: Option<P2cUpdateSender>,
     ) -> Self {
         let non_vote_stats = SigVerifierStats::default();
         let exit = Arc::new(AtomicBool::new(false));
@@ -172,6 +194,8 @@ impl SigVerifyStage {
                 },
                 scheduler_priority_floor,
             ),
+            input_tx_signature_sender,
+            p2c_update,
         );
         let servicer_thread_hdl = Self::servicer(
             exit.clone(),
@@ -180,6 +204,7 @@ impl SigVerifyStage {
                 metrics_name: "tpu-verifier",
                 stats: non_vote_stats,
             },
+            gui_core_metrics_sender.clone(),
         );
 
         Self {
@@ -202,8 +227,17 @@ impl SigVerifyStage {
     }
 
     /// Drives deduper reset and metrics reporting for the sigverify packet stream.
-    fn servicer(exit: Arc<AtomicBool>, mut state: ServicerState) -> JoinHandle<()> {
+    fn servicer(
+        exit: Arc<AtomicBool>,
+        mut state: ServicerState,
+        gui_core_metrics_sender: Option<Sender<GuiCoreMetrics>>,
+    ) -> JoinHandle<()> {
         let mut last_print = Instant::now();
+        let report_interval = if gui_core_metrics_sender.is_some() {
+            Duration::from_millis(50)
+        } else {
+            SigVerifierStats::REPORT_INTERVAL
+        };
         Builder::new()
             .name("solSigVerSvc".to_string())
             .spawn(move || {
@@ -216,8 +250,11 @@ impl SigVerifyStage {
                     ) {
                         state.stats.num_deduper_saturations += 1;
                     }
-                    if last_print.elapsed() > SigVerifierStats::REPORT_INTERVAL {
-                        state.stats.maybe_report_and_reset(state.metrics_name);
+                    if last_print.elapsed() > report_interval {
+                        state.stats.maybe_report_and_reset(
+                            state.metrics_name,
+                            gui_core_metrics_sender.as_ref(),
+                        );
                         last_print = Instant::now();
                     }
                     thread::sleep(Duration::from_millis(10));
@@ -311,6 +348,9 @@ mod tests {
             false,
             sharable_banks,
             None,
+            None,
+            None,
+            None,
         );
 
         let now = Instant::now();
@@ -370,6 +410,9 @@ mod tests {
             NonZeroUsize::new(1).unwrap(),
             false,
             sharable_banks,
+            None,
+            None,
+            None,
             None,
         );
 

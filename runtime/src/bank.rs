@@ -256,7 +256,7 @@ pub mod builtins;
 mod bundle_simulation;
 mod check_transactions;
 pub mod entry_bytes_budget;
-mod fee_distribution;
+pub mod fee_distribution;
 #[cfg(test)]
 mod jito_tests;
 mod metrics;
@@ -312,8 +312,8 @@ impl AddAssign for SquashTiming {
 
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct CollectorFeeDetails {
-    transaction_fee: u64,
-    priority_fee: u64,
+    pub transaction_fee: u64,
+    pub priority_fee: u64,
 }
 
 impl CollectorFeeDetails {
@@ -325,9 +325,17 @@ impl CollectorFeeDetails {
             .priority_fee
             .saturating_add(fee_details.prioritization_fee());
     }
-
     pub fn total_transaction_fee(&self) -> u64 {
         self.transaction_fee.saturating_add(self.priority_fee)
+    }
+
+    pub(crate) fn total_block_rewards(&self, fee_rate_governor: FeeRateGovernor) -> u64 {
+        let (deposit, _burn) = if self.transaction_fee != 0 {
+            fee_rate_governor.burn(self.transaction_fee)
+        } else {
+            (0, 0)
+        };
+        deposit.saturating_add(self.priority_fee)
     }
 
     pub fn total_priority_fee(&self) -> u64 {
@@ -345,6 +353,7 @@ impl From<FeeDetails> for CollectorFeeDetails {
 }
 
 #[derive(Debug)]
+#[repr(C)]
 pub struct BankRc {
     /// where all the Accounts are stored
     pub accounts: Arc<Accounts>,
@@ -438,6 +447,7 @@ pub type TransactionBalances = Vec<Vec<u64>>;
 pub type PreCommitResult<'a> = Result<Option<RwLockReadGuard<'a, Hash>>>;
 
 #[derive(Serialize, Deserialize, Debug, PartialEq, Eq, Default)]
+#[repr(C)]
 pub enum TransactionLogCollectorFilter {
     All,
     AllWithVotes,
@@ -447,12 +457,14 @@ pub enum TransactionLogCollectorFilter {
 }
 
 #[derive(Debug, Default)]
+#[repr(C)]
 pub struct TransactionLogCollectorConfig {
     pub mentioned_addresses: HashSet<Pubkey>,
     pub filter: TransactionLogCollectorFilter,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
+#[repr(C)]
 pub struct TransactionLogInfo {
     pub signature: Signature,
     pub result: Result<()>,
@@ -461,6 +473,7 @@ pub struct TransactionLogInfo {
 }
 
 #[derive(Default, Debug)]
+#[repr(C)]
 pub struct TransactionLogCollector {
     // All the logs collected for from this Bank.  Exact contents depend on the
     // active `TransactionLogCollectorFilter`
@@ -823,9 +836,11 @@ pub trait DropCallback: fmt::Debug {
 }
 
 #[derive(Debug, Default)]
+#[repr(C)]
 pub struct OptionalDropCallback(Option<Box<dyn DropCallback + Send + Sync>>);
 
 /// Manager for the state of all accounts and programs after processing its entries.
+#[repr(C)]
 pub struct Bank {
     /// References to accounts, parent and signature status
     pub rc: BankRc,
@@ -837,7 +852,7 @@ pub struct Bank {
     store_transaction_signatures_in_status_cache: bool,
 
     /// FIFO queue of `recent_blockhash` items
-    blockhash_queue: RwLock<BlockhashQueue>,
+    pub blockhash_queue: RwLock<BlockhashQueue>,
 
     /// Maximum age in slots a blockhash can be for a tx to be processed.
     max_processing_age: usize,
@@ -2513,6 +2528,16 @@ impl Bank {
         self.freeze_started.load(Relaxed)
     }
 
+    pub fn get_status_cache(
+        &self,
+    ) -> Arc<RwLock<StatusCache<std::result::Result<(), TransactionError>>>> {
+        self.status_cache.clone()
+    }
+
+    pub fn get_compute_budget(&self) -> Option<ComputeBudget> {
+        self.compute_budget.clone()
+    }
+
     pub fn status_cache_ancestors(&self) -> Vec<u64> {
         let (min, mut ancestors) = {
             let status_cache = self.status_cache.read().unwrap();
@@ -4110,6 +4135,8 @@ impl Bank {
                 strict_nonce_size_check: true,
                 drop_noop_transactions: true,
                 drop_bail_out_transactions: true,
+                capture_gui_timestamps: false,
+                tip_accounts: None,
             },
         );
 
@@ -4834,6 +4861,7 @@ impl Bank {
                                 loaded_accounts_data_size,
                             },
                             fee_payer_post_balance: Some(fee_payer_post_balance),
+                            tips: execution_details.tips,
                         })
                     }
                     ProcessedTransaction::FeesOnly(fees_only_tx) => Ok(CommittedTransaction {
@@ -4850,6 +4878,7 @@ impl Bank {
                         fee_payer_post_balance: Some(
                             fees_only_tx.rollback_accounts.fee_payer().1.lamports(),
                         ),
+                        tips: 0,
                     }),
                     ProcessedTransaction::NoOp(no_op_tx) => Ok(CommittedTransaction {
                         status: Err(no_op_tx.validation_error),
@@ -4863,6 +4892,7 @@ impl Bank {
                             loaded_accounts_data_size,
                         },
                         fee_payer_post_balance: no_op_tx.fee_payer_balance,
+                        tips: 0,
                     }),
                 }
             })
@@ -4960,6 +4990,8 @@ impl Bank {
                     strict_nonce_size_check: false,
                     drop_noop_transactions: false,
                     drop_bail_out_transactions: false,
+                    capture_gui_timestamps: false,
+                    tip_accounts: None,
                 },
             )
         } else {
@@ -5714,9 +5746,10 @@ impl Bank {
             ("total_us", total_us, i64),
         );
         info!(
-            "bank frozen: {slot} hash: {hash} signature_count: {} last_blockhash: {} \
+            "bank frozen: {slot} block_rewards: {} hash: {hash} signature_count: {} last_blockhash: {} \
              capitalization: {}, accounts_lt_hash checksum: {accounts_lt_hash_checksum}, stats: \
              {bank_hash_stats:?}",
+            self.collector_fee_details.read().unwrap().total_block_rewards(self.fee_rate_governor.clone()),
             self.signature_count(),
             self.last_blockhash(),
             self.capitalization(),

@@ -83,6 +83,7 @@ use {
     },
     thiserror::Error,
 };
+
 struct ReplayEntry {
     entry: EntryType<ReplayTransaction>,
     starting_index: usize,
@@ -1610,6 +1611,7 @@ fn confirm_slot_entries(
     let num_entries = entries.len();
     let mut entry_tx_starting_indexes = Vec::with_capacity(num_entries);
     let mut entry_tx_starting_index = progress.num_txs;
+
     let num_txs = entries
         .iter()
         .enumerate()

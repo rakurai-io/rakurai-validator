@@ -5,6 +5,7 @@ use {
 };
 
 #[derive(Clone, Default, PartialEq)]
+#[repr(C)]
 pub struct Ancestors {
     /// Sorted by slot, with at most one bank per slot
     ancestors: Vec<(Slot, BankId)>,

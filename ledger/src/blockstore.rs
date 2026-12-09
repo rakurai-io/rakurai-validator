@@ -375,6 +375,7 @@ impl SwitchBlockLock {
 }
 
 // ledger window
+#[repr(C)]
 pub struct Blockstore {
     ledger_path: PathBuf,
     db: Arc<Rocks>,
@@ -704,9 +705,17 @@ impl ParentInfo {
     }
 }
 
+pub fn banking_trace_path(path: &Path) -> PathBuf {
+    path.join("banking_trace")
+}
+
 impl Blockstore {
     pub fn ledger_path(&self) -> &PathBuf {
         &self.ledger_path
+    }
+
+    pub fn banking_trace_path(&self) -> PathBuf {
+        banking_trace_path(&self.ledger_path)
     }
 
     /// Wires the channel used to hand certificates recovered from blockstore to the BLS

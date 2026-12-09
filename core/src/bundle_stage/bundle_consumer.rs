@@ -16,6 +16,7 @@ use {
     solana_runtime::bank::Bank,
     solana_runtime_transaction::transaction_with_meta::TransactionWithMeta,
     solana_svm::transaction_error_metrics::TransactionErrorMetrics,
+    solana_svm_timings::wallclock_timestamp_nanos,
     solana_transaction::TransactionError,
     std::{
         iter::repeat,
@@ -26,6 +27,7 @@ use {
 
 pub struct BundleConsumer {
     consumer: Consumer,
+    capture_gui_timestamps: bool,
 }
 
 impl BundleConsumer {
@@ -33,9 +35,16 @@ impl BundleConsumer {
         committer: Committer,
         transaction_recorder: TransactionRecorder,
         log_messages_bytes_limit: Option<usize>,
+        capture_gui_timestamps: bool,
     ) -> Self {
         Self {
-            consumer: Consumer::new(committer, transaction_recorder, log_messages_bytes_limit),
+            consumer: Consumer::new(
+                committer,
+                transaction_recorder,
+                log_messages_bytes_limit,
+                capture_gui_timestamps,
+            ),
+            capture_gui_timestamps,
         }
     }
 
@@ -64,10 +73,17 @@ impl BundleConsumer {
         // Need to filter out transactions since they were sanitized earlier.
         // This means that the transaction may cross and epoch boundary (not allowed),
         //  or account lookup tables may have been closed.
+        let mut microblock_start_timestamps_nanos = Vec::new();
+        if self.capture_gui_timestamps {
+            microblock_start_timestamps_nanos.reserve(txs.len());
+        }
         let pre_results: SmallVec<[_; 5]> = txs
             .iter()
             .zip(max_ages)
             .map(|(tx, max_age)| {
+                if self.capture_gui_timestamps {
+                    microblock_start_timestamps_nanos.push(wallclock_timestamp_nanos());
+                }
                 bank.resanitize_transaction_minimally(
                     tx,
                     max_age.sanitized_epoch,
@@ -105,6 +121,8 @@ impl BundleConsumer {
             return ProcessTransactionBatchOutput {
                 cost_model_throttled_transactions_count: 0,
                 cost_model_us: 0,
+                compute_units_requested: Vec::new(),
+                microblock_start_timestamps_nanos,
                 execute_and_commit_transactions_output: ExecuteAndCommitTransactionsOutput {
                     execute_and_commit_timings: LeaderExecuteAndCommitTimings::default(),
                     error_counters,
@@ -134,7 +152,8 @@ impl BundleConsumer {
             sleep(Duration::from_millis(1));
         }
         // Consumer settles the reservation and reports throttled transactions.
-        let mut output = self
+        // The second element (compute-unit error indexes) is not used by the bundle path.
+        let (mut output, _cu_err_indexes) = self
             .consumer
             .process_and_record_transactions_with_pre_results(
                 bank,
@@ -151,6 +170,7 @@ impl BundleConsumer {
             );
         // The reservation is cost-model work too; the consumer times only its recompute.
         output.cost_model_us += reserve_us;
+        output.microblock_start_timestamps_nanos = microblock_start_timestamps_nanos;
         output
     }
 }
@@ -229,8 +249,12 @@ mod tests {
             replay_vote_sender,
             Some(Arc::new(PrioritizationFeeCache::new(0u64))),
         );
-        let consumer =
-            BundleConsumer::new(committer, TransactionRecorder::new(record_sender), None);
+        let consumer = BundleConsumer::new(
+            committer,
+            TransactionRecorder::new(record_sender),
+            None,
+            false,
+        );
         (consumer, record_receiver, replay_vote_receiver)
     }
 

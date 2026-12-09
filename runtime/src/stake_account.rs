@@ -26,6 +26,7 @@ use {
 /// wraps any account with stake state.
 #[cfg_attr(feature = "stable-abi", derive(StableAbi, StableAbiSample))]
 #[derive(Clone, Debug, Default)]
+#[repr(C)]
 pub struct StakeAccount<T> {
     // Skipped by the custom (delegation/stake-format) serializer; sample the default.
     #[cfg_attr(feature = "stable-abi", stable_abi_sample(with = "Default::default()"))]

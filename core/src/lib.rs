@@ -13,8 +13,10 @@ pub mod bam_dependencies;
 pub mod bam_discovery;
 pub mod bam_manager;
 pub mod banking_channels;
+pub mod banking_trace;
 pub mod banking_stage;
 pub(crate) mod block_creation_loop;
+pub mod bundle_burst_tracker;
 mod bundle_sigverify_stage;
 pub mod bundle_stage;
 pub mod cluster_info_vote_listener;
@@ -28,6 +30,7 @@ pub mod epoch_specs;
 pub mod fetch_stage;
 pub mod forwarding_stage;
 pub mod gen_keys;
+pub mod gui;
 pub mod multicast_shred_check_service;
 pub mod next_leader;
 pub mod optimistic_confirmation_verifier;
@@ -69,7 +72,11 @@ extern crate solana_metrics;
 use {
     bytes::Bytes,
     solana_perf::packet::{BytesPacket, Meta, PacketFlags},
-    std::net::{IpAddr, Ipv4Addr},
+    solana_pubkey::Pubkey,
+    std::{
+        net::{IpAddr, Ipv4Addr},
+        str::FromStr,
+    },
 };
 
 const UNKNOWN_IP: IpAddr = IpAddr::V4(Ipv4Addr::new(0, 0, 0, 0));
@@ -91,6 +98,9 @@ pub fn proto_packet_to_packet(p: jito_protos::proto::packet::Packet) -> BytesPac
         packet.meta_mut().size = meta.size as usize;
         packet.meta_mut().addr = meta.addr.parse().unwrap_or(UNKNOWN_IP);
         packet.meta_mut().port = meta.port as u16;
+        if let Ok(remote_pubkey) = Pubkey::from_str(&meta.addr) {
+            packet.meta_mut().set_remote_pubkey(remote_pubkey);
+        }
         if let Some(flags) = meta.flags {
             if flags.simple_vote_tx {
                 packet.meta_mut().flags.insert(PacketFlags::SIMPLE_VOTE_TX);

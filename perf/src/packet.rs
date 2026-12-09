@@ -102,6 +102,7 @@ where
 /// Representation of a packet used in TPU.
 #[cfg_attr(feature = "stable-abi", derive(StableAbi, StableAbiSample))]
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[repr(C)]
 pub struct BytesPacket {
     #[cfg_attr(
         feature = "stable-abi",
@@ -147,6 +148,18 @@ impl BytesPacket {
         Ok(Self { buffer, meta })
     }
 
+    /// Construct a `BytesPacket` by copying `packet_data` into a fresh `Bytes`
+    /// buffer. Does not share backing storage with the source slice.
+    pub fn from_copied_slice(packet_data: &[u8]) -> Self {
+        Self::from_copied_slice_with_meta(packet_data, Meta::default())
+    }
+
+    /// Like [`Self::from_copied_slice`], but uses the provided `Meta`.
+    pub fn from_copied_slice_with_meta(packet_data: &[u8], mut meta: Meta) -> Self {
+        meta.size = packet_data.len();
+        Self::new(Bytes::copy_from_slice(packet_data), meta)
+    }
+
     #[inline]
     pub fn data<I>(&self, index: I) -> Option<&<I as SliceIndex<[u8]>>::Output>
     where
@@ -189,6 +202,7 @@ impl BytesPacket {
 
 #[cfg_attr(feature = "stable-abi", derive(StableAbi, StableAbiSample))]
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[repr(C)]
 pub enum PacketBatch {
     Bytes(BytesPacketBatch),
     Single(BytesPacket),
@@ -296,6 +310,7 @@ fn to_packet_batches_for_tests<T: wincode::Serialize<Src = T>>(items: &[T]) -> V
 
 #[cfg_attr(feature = "stable-abi", derive(StableAbi, StableAbiSample))]
 #[derive(Debug, Default, Clone, Eq, PartialEq, Serialize, Deserialize)]
+#[repr(C)]
 pub struct BytesPacketBatch {
     packets: Vec<BytesPacket>,
 }

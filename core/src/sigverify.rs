@@ -4,7 +4,9 @@
 
 use {
     crate::{
-        banking_channels::BankingPacketSender, transaction_priority::calculate_priority_from_bytes,
+        banking_channels::BankingPacketSender,
+        banking_stage::scheduler_update_notifier::P2cUpdateSender,
+        transaction_priority::calculate_priority_from_bytes,
     },
     agave_banking_stage_ingress_types::{BankingPacketBatch, SchedulerPriorityFloor},
     agave_wake_channel::{Receiver, RecvError},
@@ -20,7 +22,7 @@ use {
         num::NonZeroUsize,
         sync::{
             Arc,
-            atomic::{AtomicUsize, Ordering},
+            atomic::{AtomicBool, AtomicUsize, Ordering},
         },
         thread::JoinHandle,
     },
@@ -76,6 +78,8 @@ struct WorkerPoolChannels {
     forward_stage_sender: Sender<(BankingPacketBatch, bool)>,
     sharable_banks: SharableBanks,
     non_vote_state: SigVerifyWorkerState,
+    input_tx_signature_sender: Option<(Sender<String>, Arc<AtomicBool>)>,
+    p2c_update: Option<P2cUpdateSender>,
 }
 
 pub(crate) struct SigVerifyWorkerPool {
@@ -100,12 +104,16 @@ impl SigVerifyWorkerPool {
         forward_non_votes: bool,
         sharable_banks: SharableBanks,
         non_vote_state: SigVerifyWorkerState,
+        input_tx_signature_sender: Option<(Sender<String>, Arc<AtomicBool>)>,
+        p2c_update: Option<P2cUpdateSender>,
     ) -> Self {
         let channels = WorkerPoolChannels {
             non_vote_receiver,
             forward_stage_sender,
             sharable_banks,
             non_vote_state,
+            input_tx_signature_sender,
+            p2c_update,
         };
         let worker_hdls = (0..num_workers.get())
             .map(|idx| {
@@ -135,6 +143,8 @@ impl SigVerifyWorkerPool {
                 false,
                 &channels.sharable_banks,
                 &channels.non_vote_state,
+                &channels.input_tx_signature_sender,
+                &channels.p2c_update,
             ),
             Err(RecvError) => false,
         }
@@ -148,6 +158,8 @@ impl SigVerifyWorkerPool {
         is_tpu_vote: bool,
         sharable_banks: &SharableBanks,
         state: &SigVerifyWorkerState,
+        input_tx_signature_sender: &Option<(Sender<String>, Arc<AtomicBool>)>,
+        p2c_update: &Option<P2cUpdateSender>,
     ) -> bool {
         let batch_len = batch.len();
         state.stats.total_batches.fetch_add(1, Ordering::Relaxed);
@@ -225,10 +237,17 @@ impl SigVerifyWorkerPool {
             .stats
             .max_pre_send_len
             .fetch_max(state.banking_stage_sender.len(), Ordering::Relaxed);
-        match state
-            .banking_stage_sender
-            .send(banking_packet_batch.clone())
-        {
+
+        let tx_io_sender = if is_tpu_vote {
+            &None
+        } else {
+            input_tx_signature_sender
+        };
+        match state.banking_stage_sender.send(
+            banking_packet_batch.clone(),
+            tx_io_sender,
+            p2c_update,
+        ) {
             Ok(0) => {} // avoid poking atomics if nothing was evicted (typical case)
             Ok(evicted) => {
                 // record evicted amount into metrics

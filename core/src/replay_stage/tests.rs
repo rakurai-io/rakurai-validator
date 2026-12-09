@@ -6396,6 +6396,7 @@ fn test_dumped_slot_not_causing_panic() {
             &mut progress,
             &retransmit_slots_sender,
             &mut SkippedSlotsInfo::default(),
+            &BankingTracer::new_disabled(),
             has_new_vote_been_rooted,
             &MigrationStatus::default(),
         )
@@ -7077,6 +7078,7 @@ fn test_skip_leader_slot_for_existing_slot() {
             &mut progress,
             &retransmit_slots_sender,
             &mut SkippedSlotsInfo::default(),
+            &BankingTracer::new_disabled(),
             has_new_vote_been_rooted,
             &MigrationStatus::default(),
         )
@@ -7107,6 +7109,7 @@ fn test_skip_leader_slot_for_existing_slot() {
             &mut progress,
             &retransmit_slots_sender,
             &mut SkippedSlotsInfo::default(),
+            &BankingTracer::new_disabled(),
             has_new_vote_been_rooted,
             &MigrationStatus::default(),
         )
