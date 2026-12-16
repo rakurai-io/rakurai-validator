@@ -208,6 +208,16 @@ impl GeyserPluginHost {
         false
     }
 
+    /// Check if there is any plugin interested in slot leader notifications
+    pub fn slot_leader_notifications_enabled(&self) -> bool {
+        for plugin in &self.plugins {
+            if plugin.slot_leader_notifications_enabled() {
+                return true;
+            }
+        }
+        false
+    }
+
     /// Check if there is any plugin interested in deshred transaction data
     pub fn deshred_transaction_notifications_enabled(&self) -> bool {
         for plugin in &self.plugins {
@@ -273,6 +283,13 @@ pub enum GeyserPluginHostError {
 
     #[error("The GeyserPlugin on_load method failed (error: {0})")]
     PluginStartError(String),
+
+    #[error(
+        "Geyser plugin version mismatch (expected: {expected}, found: {found}); expected lib \
+         format: lib<name>-{expected}.so; version check is disabled by default. Set \
+         `check_version: true` to enforce; mismatches versions may cause node crashes"
+    )]
+    VersionMismatch { expected: String, found: String },
 }
 
 /// Loads a plugin and returns it with the config path for `GeyserPlugin::on_load`.
@@ -324,6 +341,43 @@ pub unsafe fn load_plugin_from_config(
     let libpath = result["libpath"]
         .as_str()
         .ok_or(GeyserPluginHostError::LibPathNotSet)?;
+
+    // Rakurai: optional geyser lib version check (`"check_version": true` in the plugin config).
+    let check_version = result["check_version"].as_bool().unwrap_or(false); // default = false
+    if check_version {
+        let file = Path::new(libpath)
+            .file_name()
+            .and_then(|f| f.to_str())
+            .ok_or(GeyserPluginHostError::LibPathNotSet)?
+            .strip_prefix("lib")
+            .ok_or(GeyserPluginHostError::InvalidConfigFileFormat(format!(
+                "Invalid lib name format (missing 'lib' prefix): {}",
+                libpath
+            )))?
+            .strip_suffix(".so")
+            .ok_or(GeyserPluginHostError::InvalidConfigFileFormat(format!(
+                "Invalid lib name format (missing '.so' suffix): {}",
+                libpath
+            )))?;
+
+        let major: u16 = env!("CARGO_PKG_VERSION_MAJOR").parse().unwrap();
+        let minor: u16 = env!("CARGO_PKG_VERSION_MINOR").parse().unwrap();
+        let patch: u16 = env!("CARGO_PKG_VERSION_PATCH").parse().unwrap();
+        let release_version = format!("{}_{}_{}", major, minor, patch);
+
+        // The lib filename is lib<name>-<version>.so where <version> is
+        // MAJOR_MINOR_PATCH (clean) or MAJOR_MINOR_PATCH-<prerelease> (with suffix).
+        // Match if the segment after the plugin name starts with the expected version.
+        let version_suffix = format!("-{}", release_version);
+        if !file.contains(&version_suffix) {
+            let found = file.rsplit_once('-').map(|(_, v)| v).unwrap_or(file);
+            return Err(GeyserPluginHostError::VersionMismatch {
+                expected: release_version,
+                found: found.to_string(),
+            });
+        }
+    }
+
     let mut libpath = PathBuf::from(libpath);
     if libpath.is_relative() {
         libpath = geyser_plugin_config_file.with_file_name(libpath);
@@ -365,6 +419,7 @@ mod tests {
         transactions: bool,
         entries: bool,
         block_footer: bool,
+        slot_leader: bool,
         deshred: bool,
         deshred_alt: bool,
     }
@@ -393,6 +448,9 @@ mod tests {
         }
         fn block_footer_notifications_enabled(&self) -> bool {
             self.kinds.block_footer
+        }
+        fn slot_leader_notifications_enabled(&self) -> bool {
+            self.kinds.slot_leader
         }
         fn deshred_transaction_notifications_enabled(&self) -> bool {
             self.kinds.deshred
@@ -424,14 +482,15 @@ mod tests {
         })
     }
 
-    /// Reads all seven fan-ins of a manager in a fixed order.
-    fn enabled_kinds(manager: &GeyserPluginHost) -> [bool; 7] {
+    /// Reads all fan-ins of a manager in a fixed order.
+    fn enabled_kinds(manager: &GeyserPluginHost) -> [bool; 8] {
         [
             manager.account_data_notifications_enabled(),
             manager.account_data_snapshot_notifications_enabled(),
             manager.transaction_notifications_enabled(),
             manager.entry_notifications_enabled(),
             manager.block_footer_notifications_enabled(),
+            manager.slot_leader_notifications_enabled(),
             manager.deshred_transaction_notifications_enabled(),
             manager.deshred_transaction_alt_resolution_enabled(),
         ]
@@ -469,19 +528,20 @@ mod tests {
         );
     }
 
-    /// A notification kind is enabled when *any* loaded plugin asks for it, and each of the
-    /// seven kinds is answered independently of the others.
+    /// A notification kind is enabled when *any* loaded plugin asks for it, and each kind is
+    /// answered independently of the others.
     #[test]
     fn test_notifications_enabled_is_per_kind_and_any_plugin() {
         let manager = GeyserPluginHost::default();
-        assert_eq!(enabled_kinds(&manager), [false; 7]);
+        assert_eq!(enabled_kinds(&manager), [false; 8]);
 
-        let setters: [fn(&mut Kinds); 7] = [
+        let setters: [fn(&mut Kinds); 8] = [
             |k| k.accounts = true,
             |k| k.snapshot = true,
             |k| k.transactions = true,
             |k| k.entries = true,
             |k| k.block_footer = true,
+            |k| k.slot_leader = true,
             |k| k.deshred = true,
             |k| k.deshred_alt = true,
         ];
@@ -498,7 +558,7 @@ mod tests {
                 name: "one-kind",
                 kinds,
             }));
-            let mut expected = [false; 7];
+            let mut expected = [false; 8];
             expected[i] = true;
             assert_eq!(enabled_kinds(&manager), expected, "kind index {i}");
         }

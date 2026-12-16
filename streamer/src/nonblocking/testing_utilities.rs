@@ -63,6 +63,7 @@ pub fn spawn_stake_weighted_qos_server(
         quic_server_params,
         swqos,
         cancel,
+        None,
     )
 }
 
