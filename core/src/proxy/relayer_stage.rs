@@ -250,8 +250,12 @@ impl RelayerStage {
                     return Ok(());
                 }
 
-                let packet_batch = proto_packets_to_batch(proto_batch.packets);
+                let mut packet_batch = proto_packets_to_batch(proto_batch.packets);
                 relayer_stats.num_packets += packet_batch.len() as u64;
+
+                for packet in packet_batch.iter_mut() {
+                    packet.meta_mut().bypass_delay(true);
+                }
 
                 packet_tx
                     .send(packet_batch)

@@ -30,5 +30,21 @@ fn main() -> Result<(), std::io::Error> {
         .bytes(".bam_types.MultipleAtomicTxnBatch.mss_padding")
         .server_mod_attribute(".", "#[allow(clippy::default_trait_access)]")
         .server_mod_attribute(".", "#[allow(clippy::mixed_attributes_style)]")
+        .type_attribute(
+            "bam_types.AtomicTxnBatch",
+            "#[derive(serde::Serialize, serde::Deserialize)]",
+        )
+        .type_attribute(
+            "bam_types.Packet",
+            "#[derive(serde::Serialize, serde::Deserialize)]",
+        )
+        .type_attribute(
+            "bam_types.Meta",
+            "#[derive(serde::Serialize, serde::Deserialize)]",
+        )
+        .type_attribute(
+            "bam_types.PacketFlags",
+            "#[derive(serde::Serialize, serde::Deserialize)]",
+        )
         .compile_protos(&protos, &["protos", "bam-protos"])
 }

@@ -1,7 +1,6 @@
 use {
-    super::receive_and_buffer::{PrecheckResult, precheck_transaction},
+    super::receive_and_buffer::{CheckResult, CheckWork, precheck_transaction},
     crossbeam_channel::{Receiver, Sender},
-    solana_perf::packet::bytes::Bytes,
     solana_poh::poh_recorder::SharedLeaderState,
     solana_pubkey::Pubkey,
     solana_runtime::{bank::Bank, bank_forks::SharableBanks},
@@ -15,8 +14,8 @@ use {
 
 pub(crate) fn spawn_check_workers(
     num_workers: NonZeroUsize,
-    work_receiver: Receiver<Bytes>,
-    result_sender: Sender<PrecheckResult>,
+    work_receiver: Receiver<CheckWork>,
+    result_sender: Sender<CheckResult>,
     sharable_banks: SharableBanks,
     shared_leader_state: SharedLeaderState,
     filter_keys: Arc<HashSet<Pubkey>>,
@@ -45,20 +44,46 @@ pub(crate) fn spawn_check_workers(
 }
 
 fn run_check_worker(
-    work_receiver: Receiver<Bytes>,
-    result_sender: Sender<PrecheckResult>,
+    work_receiver: Receiver<CheckWork>,
+    result_sender: Sender<CheckResult>,
     sharable_banks: SharableBanks,
     shared_leader_state: SharedLeaderState,
     filter_keys: Arc<HashSet<Pubkey>>,
 ) {
-    while let Ok(bytes) = work_receiver.recv() {
+    while let Ok(CheckWork {
+        bytes,
+        arrival_timestamp_nanos,
+        source_ipv4,
+        stamp,
+        should_not_delay,
+    }) = work_receiver.recv()
+    {
         let banks = sharable_banks.load();
         let working_bank = preferred_working_bank(&shared_leader_state, banks.working_bank);
-        let result = precheck_transaction(bytes, &banks.root_bank, &working_bank, &filter_keys);
+        // A refcount clone, kept so a failed check can still be reported.
+        let result = precheck_transaction(
+            bytes.clone(),
+            &banks.root_bank,
+            &working_bank,
+            &filter_keys,
+        )
+        .map(|mut prechecked| {
+            // Preserve receive-time GUI metadata
+            prechecked
+                .state
+                .set_ingress_metadata(arrival_timestamp_nanos, source_ipv4);
+            prechecked
+        })
+        .map_err(|err| (err, bytes));
 
         // A result queue at capacity applies backpressure to check workers. Accepted
         // work is never dropped by a worker.
-        if result_sender.send(result).is_err() {
+        let check_result = CheckResult {
+            stamp,
+            should_not_delay,
+            result,
+        };
+        if result_sender.send(check_result).is_err() {
             return;
         }
     }
@@ -79,11 +104,17 @@ fn preferred_working_bank(
 #[cfg(test)]
 mod tests {
     use {
-        super::*, crate::banking_stage::tests::create_slow_genesis_config,
-        crossbeam_channel::bounded, solana_account::AccountSharedData,
-        solana_leader_schedule::SlotLeader, solana_ledger::genesis_utils::GenesisConfigInfo,
-        solana_perf::packet::BytesPacket, solana_poh::poh_recorder::LeaderState,
-        solana_runtime::bank::Bank, solana_sdk_ids::system_program, solana_signer::Signer,
+        super::*,
+        crate::banking_stage::tests::create_slow_genesis_config,
+        crossbeam_channel::bounded,
+        solana_account::AccountSharedData,
+        solana_leader_schedule::SlotLeader,
+        solana_ledger::genesis_utils::GenesisConfigInfo,
+        solana_perf::packet::{BytesPacket, bytes::Bytes},
+        solana_poh::poh_recorder::LeaderState,
+        solana_runtime::bank::Bank,
+        solana_sdk_ids::system_program,
+        solana_signer::Signer,
         solana_system_transaction::transfer,
     };
 
@@ -95,6 +126,16 @@ mod tests {
         } = create_slow_genesis_config(u64::MAX);
         let (_bank, bank_forks) = Bank::new_with_bank_forks_for_tests(&genesis_config);
         (bank_forks.read().unwrap().sharable_banks(), mint_keypair)
+    }
+
+    fn work(bytes: Bytes) -> CheckWork {
+        CheckWork {
+            bytes,
+            arrival_timestamp_nanos: 0,
+            source_ipv4: 0,
+            stamp: None,
+            should_not_delay: true,
+        }
     }
 
     fn transaction_bytes(
@@ -128,13 +169,12 @@ mod tests {
         );
         for _ in 0..8 {
             work_sender
-                .send(transaction_bytes(&sharable_banks, &mint_keypair))
+                .send(work(transaction_bytes(&sharable_banks, &mint_keypair)))
                 .unwrap();
         }
 
         for _ in 0..8 {
-            let result = result_receiver.recv().unwrap();
-            assert!(result.is_ok());
+            assert!(result_receiver.recv().unwrap().result.is_ok());
         }
 
         drop(work_sender);
@@ -184,21 +224,68 @@ mod tests {
         .unwrap();
 
         work_sender
-            .send(transaction_bytes(&sharable_banks, &mint_keypair))
+            .send(work(transaction_bytes(&sharable_banks, &mint_keypair)))
             .unwrap();
-        assert!(result_receiver.recv().unwrap().is_ok());
+        assert!(result_receiver.recv().unwrap().result.is_ok());
 
         shared_leader_state.store(Arc::new(LeaderState::new(None, 0, None, None)));
         work_sender
-            .send(transaction_bytes(&sharable_banks, &mint_keypair))
+            .send(work(transaction_bytes(&sharable_banks, &mint_keypair)))
             .unwrap();
         assert!(matches!(
-            result_receiver.recv().unwrap(),
-            Err(crate::banking_stage::transaction_scheduler::receive_and_buffer::IngressCheckError::FeePayer)
+            result_receiver.recv().unwrap().result,
+            Err((crate::banking_stage::transaction_scheduler::receive_and_buffer::IngressCheckError::FeePayer, _))
         ));
 
         drop(work_sender);
         worker.join().unwrap();
+    }
+
+    #[test]
+    fn ingress_metadata_survives_check_worker() {
+        let (sharable_banks, mint_keypair) = test_banks();
+        let (work_sender, work_receiver) = bounded(1);
+        let (result_sender, result_receiver) = bounded(1);
+        let worker_handles = spawn_check_workers(
+            NonZeroUsize::new(1).unwrap(),
+            work_receiver,
+            result_sender,
+            sharable_banks.clone(),
+            SharedLeaderState::new(0, None, None),
+            Arc::default(),
+        );
+
+        let arrival = 42_i64;
+        let source_ipv4 = u32::from(std::net::Ipv4Addr::new(10, 0, 0, 7));
+        let stamp = quanta::Instant::now();
+        work_sender
+            .send(CheckWork {
+                bytes: transaction_bytes(&sharable_banks, &mint_keypair),
+                arrival_timestamp_nanos: arrival,
+                source_ipv4,
+                stamp: Some(stamp),
+                should_not_delay: false,
+            })
+            .unwrap();
+
+        let CheckResult {
+            stamp: echoed_stamp,
+            should_not_delay,
+            result,
+        } = result_receiver.recv().unwrap();
+        assert_eq!(echoed_stamp, Some(stamp));
+        assert!(!should_not_delay);
+        let Ok(prechecked) = result else {
+            panic!("transfer must pass prechecks");
+        };
+        assert_eq!(prechecked.state.arrival_timestamp_nanos(), arrival);
+        assert_eq!(prechecked.state.source_ipv4(), source_ipv4);
+
+        drop(work_sender);
+        drop(result_receiver);
+        worker_handles
+            .into_iter()
+            .for_each(|handle| assert!(handle.join().is_ok()));
     }
 }
 

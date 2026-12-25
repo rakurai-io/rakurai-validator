@@ -1,17 +1,19 @@
 use {
     super::scheduler::SchedulingSummary,
+    crate::gui::GuiCoreMetrics,
     solana_clock::Slot,
     solana_time_utils::AtomicInterval,
     std::{
         num::Saturating,
         time::{Duration, Instant},
     },
+    crossbeam_channel::Sender,
 };
 
 #[derive(Default)]
 pub struct SchedulerCountMetrics {
-    interval: IntervalSchedulerCountMetrics,
-    slot: SlotSchedulerCountMetrics,
+    pub interval: IntervalSchedulerCountMetrics,
+    pub slot: SlotSchedulerCountMetrics,
 }
 
 impl SchedulerCountMetrics {
@@ -26,12 +28,19 @@ impl SchedulerCountMetrics {
         update(&mut self.slot.metrics);
     }
 
-    pub fn maybe_report_and_reset_slot(&mut self, slot: Option<Slot>) {
-        self.slot.maybe_report_and_reset(slot);
+    pub fn maybe_report_and_reset_slot(&mut self, slot: Option<Slot>, bam_controller: bool) {
+        self.slot.maybe_report_and_reset(slot, bam_controller);
     }
 
-    pub fn maybe_report_and_reset_interval(&mut self, should_report: bool) {
-        self.interval.maybe_report_and_reset(should_report);
+    pub fn maybe_report_and_reset_interval(
+        &mut self,
+        should_report: bool,
+        bam_controller: bool,
+        gui_core_metrics_sender: Option<&Sender<GuiCoreMetrics>>,
+        report_interval_ms: u64,
+    ) -> bool {
+        self.interval
+            .maybe_report_and_reset(should_report, bam_controller, gui_core_metrics_sender, report_interval_ms)
     }
 
     pub fn interval_has_data(&self) -> bool {
@@ -40,18 +49,18 @@ impl SchedulerCountMetrics {
 }
 
 #[derive(Default)]
-struct IntervalSchedulerCountMetrics {
+pub struct IntervalSchedulerCountMetrics {
     interval: AtomicInterval,
-    metrics: SchedulerCountMetricsInner,
+    pub metrics: SchedulerCountMetricsInner,
 }
 
 #[derive(Default)]
-struct SlotSchedulerCountMetrics {
+pub struct SlotSchedulerCountMetrics {
     slot: Option<Slot>,
-    metrics: SchedulerCountMetricsInner,
+    pub metrics: SchedulerCountMetricsInner,
 }
 
-#[derive(Default)]
+#[derive(Default, Clone)]
 pub struct SchedulerCountMetricsInner {
     id: String,
     /// Number of packets received.
@@ -103,24 +112,47 @@ pub struct SchedulerCountMetricsInner {
 }
 
 impl IntervalSchedulerCountMetrics {
-    fn maybe_report_and_reset(&mut self, should_report: bool) {
-        const REPORT_INTERVAL_MS: u64 = 1000;
-        if self.interval.should_update(REPORT_INTERVAL_MS) {
+    fn maybe_report_and_reset(
+        &mut self,
+        should_report: bool,
+        bam_controller: bool,
+        gui_core_metrics_sender: Option<&Sender<GuiCoreMetrics>>,
+        report_interval_ms: u64,
+    ) -> bool {
+        let name = if bam_controller {
+            "bam_banking_stage_scheduler_counts"
+        } else {
+            "banking_stage_scheduler_counts"
+        };
+        if self.interval.should_update(report_interval_ms) {
+            let report_interval_passed = true;
             if should_report {
-                self.metrics.report("banking_stage_scheduler_counts", None);
+                if let Some(gui_core_metrics_sender) = gui_core_metrics_sender {
+                    if let Err(err) = gui_core_metrics_sender.try_send(GuiCoreMetrics::StandardScheduler(self.metrics.clone())) {
+                        warn!("failed to send StandardScheduler gui metrics: {err}");
+                    }
+                }
+                self.metrics.report(name, None);
             }
             self.metrics.reset();
+            report_interval_passed
+        } else {
+            false
         }
     }
 }
 
 impl SlotSchedulerCountMetrics {
-    fn maybe_report_and_reset(&mut self, slot: Option<Slot>) {
+    fn maybe_report_and_reset(&mut self, slot: Option<Slot>, bam_controller: bool) {
+        let name = if bam_controller {
+            "bam_banking_stage_scheduler_slot_counts"
+        } else {
+            "banking_stage_scheduler_slot_counts"
+        };
         if self.slot != slot {
             // Only report if there was an assigned slot.
             if self.slot.is_some() {
-                self.metrics
-                    .report("banking_stage_scheduler_slot_counts", self.slot);
+                self.metrics.report(name, self.slot);
             }
             self.metrics.reset();
             self.slot = slot;
@@ -232,7 +264,7 @@ impl SchedulerCountMetricsInner {
             || self.num_dropped_on_clean != Saturating(0)
     }
 
-    fn reset(&mut self) {
+    pub fn reset(&mut self) {
         self.num_received = Saturating(0);
         self.num_buffered = Saturating(0);
         self.num_scheduled = Saturating(0);
@@ -282,8 +314,8 @@ impl SchedulerCountMetricsInner {
 
 #[derive(Default)]
 pub struct SchedulerTimingMetrics {
-    interval: IntervalSchedulerTimingMetrics,
-    slot: SlotSchedulerTimingMetrics,
+    pub interval: IntervalSchedulerTimingMetrics,
+    pub slot: SlotSchedulerTimingMetrics,
 }
 
 impl SchedulerTimingMetrics {
@@ -298,25 +330,26 @@ impl SchedulerTimingMetrics {
         update(&mut self.slot.metrics);
     }
 
-    pub fn maybe_report_and_reset_slot(&mut self, slot: Option<Slot>) {
-        self.slot.maybe_report_and_reset(slot);
+    pub fn maybe_report_and_reset_slot(&mut self, slot: Option<Slot>, bam_controller: bool) {
+        self.slot.maybe_report_and_reset(slot, bam_controller);
     }
 
-    pub fn maybe_report_and_reset_interval(&mut self, should_report: bool) {
-        self.interval.maybe_report_and_reset(should_report);
+    pub fn maybe_report_and_reset_interval(&mut self, should_report: bool, bam_controller: bool) {
+        self.interval
+            .maybe_report_and_reset(should_report, bam_controller);
     }
 }
 
 #[derive(Default)]
-struct IntervalSchedulerTimingMetrics {
+pub struct IntervalSchedulerTimingMetrics {
     interval: AtomicInterval,
-    metrics: SchedulerTimingMetricsInner,
+    pub metrics: SchedulerTimingMetricsInner,
 }
 
 #[derive(Default)]
-struct SlotSchedulerTimingMetrics {
+pub struct SlotSchedulerTimingMetrics {
     slot: Option<Slot>,
-    metrics: SchedulerTimingMetricsInner,
+    pub metrics: SchedulerTimingMetricsInner,
 }
 
 #[derive(Default)]
@@ -341,11 +374,16 @@ pub struct SchedulerTimingMetricsInner {
 }
 
 impl IntervalSchedulerTimingMetrics {
-    fn maybe_report_and_reset(&mut self, should_report: bool) {
+    fn maybe_report_and_reset(&mut self, should_report: bool, bam_controller: bool) {
+        let name = if bam_controller {
+            "bam_banking_stage_scheduler_timing"
+        } else {
+            "banking_stage_scheduler_timing"
+        };
         const REPORT_INTERVAL_MS: u64 = 1000;
         if self.interval.should_update(REPORT_INTERVAL_MS) {
             if should_report {
-                self.metrics.report("banking_stage_scheduler_timing", None);
+                self.metrics.report(name, None);
             }
             self.metrics.reset();
         }
@@ -353,12 +391,16 @@ impl IntervalSchedulerTimingMetrics {
 }
 
 impl SlotSchedulerTimingMetrics {
-    fn maybe_report_and_reset(&mut self, slot: Option<Slot>) {
+    fn maybe_report_and_reset(&mut self, slot: Option<Slot>, bam_controller: bool) {
+        let name = if bam_controller {
+            "bam_banking_stage_scheduler_slot_timing"
+        } else {
+            "banking_stage_scheduler_slot_timing"
+        };
         if self.slot != slot {
             // Only report if there was an assigned slot.
             if self.slot.is_some() {
-                self.metrics
-                    .report("banking_stage_scheduler_slot_timing", self.slot);
+                self.metrics.report(name, self.slot);
             }
             self.metrics.reset();
             self.slot = slot;
@@ -406,7 +448,7 @@ impl SchedulerTimingMetricsInner {
         solana_metrics::submit(datapoint, log::Level::Info);
     }
 
-    fn reset(&mut self) {
+    pub fn reset(&mut self) {
         self.decision_time_us = Saturating(0);
         self.receive_time_us = Saturating(0);
         self.buffer_time_us = Saturating(0);
@@ -487,7 +529,12 @@ impl SchedulingDetails {
         self.sum_unschedulable_threads += scheduling_summary.num_unschedulable_threads;
     }
 
-    pub fn maybe_report(&mut self) {
+    pub fn maybe_report(&mut self, bam_controller: bool) {
+        let name = if bam_controller {
+            "bam_scheduling_details"
+        } else {
+            "scheduling_details"
+        };
         const REPORT_INTERVAL: Duration = Duration::from_millis(20);
         let now = Instant::now();
         if now.duration_since(self.last_report) > REPORT_INTERVAL {
@@ -499,7 +546,7 @@ impl SchedulingDetails {
                     .checked_div(self.num_schedule_calls),
             ) {
                 let datapoint = create_datapoint!(
-                    @point "scheduling_details",
+                    @point name,
                     "id" => self.id,
                     ("num_schedule_calls", self.num_schedule_calls, i64),
                     ("min_starting_queue_size", self.min_starting_queue_size, i64),

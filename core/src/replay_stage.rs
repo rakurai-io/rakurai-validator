@@ -2,6 +2,7 @@
 use {
     crate::{
         banking_stage::update_bank_forks_and_poh_recorder_for_new_tpu_bank,
+        banking_trace::BankingTracer,
         block_creation_loop::ReplayHighestFrozen,
         cluster_info_vote_listener::{
             DuplicateConfirmedSlotsReceiver, GossipVerifiedVoteHashReceiver, VoteTracker,
@@ -460,6 +461,7 @@ pub struct ReplayStageConfig {
     pub vote_tracker: Arc<VoteTracker>,
     pub cluster_slots: Arc<ClusterSlots>,
     pub snapshot_controller: Option<Arc<SnapshotController>>,
+    pub banking_tracer: Arc<BankingTracer>,
     pub replay_highest_frozen: Arc<ReplayHighestFrozen>,
     pub highest_parent_ready: Arc<RwLock<(Slot, Block)>>,
     pub(crate) replay_arena: Option<Arena>,
@@ -782,6 +784,7 @@ impl ReplayStage {
             vote_tracker,
             cluster_slots,
             snapshot_controller,
+            banking_tracer,
             replay_highest_frozen,
             highest_parent_ready,
             replay_arena,
@@ -1591,6 +1594,7 @@ impl ReplayStage {
                             &mut progress,
                             &retransmit_slots_sender,
                             &mut skipped_slots_info,
+                            &banking_tracer,
                             has_new_vote_been_rooted,
                             migration_status.as_ref(),
                         )
@@ -3030,6 +3034,7 @@ impl ReplayStage {
         progress_map: &mut ProgressMap,
         retransmit_slots_sender: &Sender<Slot>,
         skipped_slots_info: &mut SkippedSlotsInfo,
+        banking_tracer: &Arc<BankingTracer>,
         has_new_vote_been_rooted: bool,
         migration_status: &MigrationStatus,
     ) -> Option<Slot> {
@@ -3136,11 +3141,15 @@ impl ReplayStage {
                 poh_slot,
                 root_slot,
                 next_leader,
+                my_pubkey,
                 rpc_subscriptions,
                 slot_status_notifier,
                 NewBankOptions { vote_only_bank },
             )
             .mark_leader_bank();
+            // make sure parent is frozen for finalized hashes via the above
+            // new()-ing of its child bank
+            banking_tracer.hash_event(parent.slot(), &parent.last_blockhash(), &parent.hash());
 
             update_bank_forks_and_poh_recorder_for_new_tpu_bank(
                 bank_forks,
@@ -5566,6 +5575,7 @@ impl ReplayStage {
                     child_slot,
                     root,
                     leader,
+                    my_pubkey,
                     rpc_subscriptions,
                     slot_status_notifier,
                     options,
@@ -5650,6 +5660,7 @@ impl ReplayStage {
         slot: u64,
         root_slot: u64,
         leader: SlotLeader,
+        my_pubkey: &Pubkey,
         rpc_subscriptions: Option<&RpcSubscriptions>,
         slot_status_notifier: &Option<SlotStatusNotifier>,
         new_bank_options: NewBankOptions,
@@ -5658,6 +5669,16 @@ impl ReplayStage {
             rpc_subscriptions.notify_slot(slot, parent.slot(), root_slot);
         }
         let parent_slot = parent.slot();
+        // Emit before Bank::new_from_parent so plugins learn the leader ahead of
+        // construction-time account stores (sysvars/rewards) and later txn updates.
+        // my_leader_slot uses the live identity so set-identity/hot-swap is correct.
+        if let Some(slot_status_notifier) = slot_status_notifier {
+            slot_status_notifier.read().unwrap().notify_slot_leader(
+                slot,
+                &leader.id,
+                Self::leader_is_me(&leader.id, my_pubkey),
+            );
+        }
         let bank = Bank::new_from_parent_with_options(parent, leader, slot, new_bank_options);
         if let Some(slot_status_notifier) = slot_status_notifier {
             slot_status_notifier.read().unwrap().notify_created_bank(

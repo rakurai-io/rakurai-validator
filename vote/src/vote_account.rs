@@ -42,6 +42,7 @@ use {
 };
 
 #[derive(Clone, Debug, PartialEq)]
+#[repr(C)]
 pub struct VoteAccount(Arc<VoteAccountInner>);
 
 #[derive(Debug, Error)]
@@ -53,6 +54,7 @@ pub enum Error {
 }
 
 #[derive(Debug)]
+#[repr(C)]
 struct VoteAccountInner {
     account: AccountSharedData,
     vote_state_view: VoteStateView,
@@ -65,6 +67,7 @@ pub type VoteAccountsHashMap = HashMap<Pubkey, (/*stake:*/ u64, VoteAccount)>;
     feature = "dev-context-only-utils",
     field_qualifiers(vote_accounts(pub))
 )]
+#[repr(C)]
 pub struct VoteAccounts {
     vote_accounts: Arc<VoteAccountsHashMap>,
     // Inner Arc is meant to implement copy-on-write semantics.

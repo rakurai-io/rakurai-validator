@@ -69,6 +69,7 @@ pub(crate) struct EpochBoundaryStakes {
 }
 
 #[derive(Default, Debug)]
+#[repr(C)]
 pub(crate) struct StakesCache(RwLock<Stakes<StakeAccount>>);
 
 impl StakesCache {
@@ -76,8 +77,7 @@ impl StakesCache {
         Self(RwLock::new(stakes))
     }
 
-    #[cfg_attr(feature = "dev-context-only-utils", qualifiers(pub))]
-    pub(crate) fn stakes(&self) -> RwLockReadGuard<'_, Stakes<StakeAccount>> {
+    pub fn stakes(&self) -> RwLockReadGuard<'_, Stakes<StakeAccount>> {
         self.0.read().unwrap()
     }
 
@@ -188,6 +188,7 @@ impl StakesCache {
 /// the need to load the stake account from accounts-db when working with
 /// stake-delegations.
 #[derive(Default, Clone, PartialEq, Debug)]
+#[repr(C)]
 #[cfg_attr(
     feature = "dev-context-only-utils",
     field_qualifiers(

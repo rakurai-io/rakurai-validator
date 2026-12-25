@@ -7,11 +7,13 @@
 use {
     crate::{
         banking_channels::BankingPacketSender,
+        banking_trace::BankingTracer,
         block_creation_loop::rewards::{
             certs_requestor::CertsRequestor,
             msg_types::{RewardRequestToken, RewardRespSucc},
             reward_certs_service::RewardCertsService,
         },
+        bundle_burst_tracker::{self, LeaderWindowTiming},
         replay_stage::{Finalizer, ReplayStage},
     },
     agave_bls_sigverify::rewards::RewardInput,
@@ -48,7 +50,9 @@ use {
         bank_forks::{BankForks, SharableBanks},
         bank_forks_controller::{BankForksController, BankForksControllerError},
         block_component_processor::BlockComponentProcessor,
-        leader_schedule_utils::{last_of_consecutive_leader_slots, leader_slot_index},
+        leader_schedule_utils::{
+            last_of_consecutive_leader_slots, leader_slot_index, remaining_slots_in_window,
+        },
         transaction_execution::{
             TransactionHistoryPurgeInput, TransactionHistoryPurgeSource, TransactionStatusSender,
         },
@@ -81,13 +85,13 @@ mod stats;
 // - broadcast.
 // Recording stops this much before the slot timeout so block completion has time to finish before
 // the leader window deadline.
-const TIME_TO_COMPLETE_BLOCK_BROADCAST: Duration = Duration::from_millis(6);
+const TIME_TO_COMPLETE_BLOCK_BROADCAST: Duration = Duration::from_millis(0);
 
 // Empirically derived value estimating the average turbine transmission time
 // over a leader window. Agave will terminate block production early such that
 // an external observer views `bank.ns_per_slot()` time between consecutive block
 // completions.
-const BLOCK_PRODUCTION_BUFFER: Duration = Duration::from_millis(50);
+const BLOCK_PRODUCTION_BUFFER: Duration = Duration::from_millis(0);
 
 /// Source of a leader-window notification consumed by BCL.
 enum ParentSource {
@@ -147,6 +151,7 @@ pub struct BlockCreationLoopConfig {
     pub poh_recorder: Arc<RwLock<PohRecorder>>,
     pub leader_schedule_cache: Arc<LeaderScheduleCache>,
     pub rpc_subscriptions: Option<Arc<RpcSubscriptions>>,
+    pub banking_tracer: Arc<BankingTracer>,
 
     // Notifiers
     pub slot_status_notifier: Option<SlotStatusNotifier>,
@@ -187,6 +192,7 @@ struct LeaderContext {
     alpenglow_slot_clock: SharedAlpenglowSlotClock,
     bank_forks_controller: Arc<dyn BankForksController>,
     rpc_subscriptions: Option<Arc<RpcSubscriptions>>,
+    banking_tracer: Arc<BankingTracer>,
     slot_status_notifier: Option<SlotStatusNotifier>,
     entry_notification_sender: Option<EntryNotifierSender>,
     transaction_status_sender: Option<TransactionStatusSender>,
@@ -194,6 +200,18 @@ struct LeaderContext {
     reward_certs_requestor: CertsRequestor,
     /// Banking-stage ingress used to reschedule transactions after sad handover.
     banking_stage_sender: BankingPacketSender,
+
+    /// Start delay / per-slot extension for the active leader window (from scheduler FFI).
+    window_timing: LeaderWindowTiming,
+    /// Extension applied at each slot start; dynamic path may redecide mid-window.
+    slot_extensions: [Duration; 4],
+    /// `true` when `rs_cfg_dd == 1` (BE burst phase-align + mid-window redecide).
+    dynamic_delay: bool,
+    /// First slot of the active leader window and the wall time of its `block_timer`
+    /// (ParentReady, or the optimistic parent with fast leader handover; before the start
+    /// delay). The banking trace stamps that slot's parent `BlockAndBankHash` event with it, so
+    /// simulations anchor on the window start instead of on the delayed slot open.
+    trace_window_start: Option<(Slot, SystemTime)>,
 
     // Metrics
     metrics: LoopMetrics,
@@ -271,6 +289,7 @@ fn start_loop(config: BlockCreationLoopConfig, reward_certs_requestor: CertsRequ
         poh_recorder,
         leader_schedule_cache,
         rpc_subscriptions,
+        banking_tracer,
         slot_status_notifier,
         entry_notification_sender,
         transaction_status_sender,
@@ -328,12 +347,17 @@ fn start_loop(config: BlockCreationLoopConfig, reward_certs_requestor: CertsRequ
         alpenglow_slot_clock,
         bank_forks_controller,
         rpc_subscriptions,
+        banking_tracer,
         slot_status_notifier,
         entry_notification_sender,
         transaction_status_sender,
         replay_highest_frozen,
         reward_certs_requestor,
         banking_stage_sender,
+        window_timing: LeaderWindowTiming::ZERO,
+        slot_extensions: [Duration::ZERO; 4],
+        dynamic_delay: false,
+        trace_window_start: None,
         metrics: LoopMetrics::default(),
         highest_finalized,
         genesis_cert_block_marker,
@@ -465,12 +489,55 @@ fn reset_poh_recorder(bank: &Arc<Bank>, ctx: &LeaderContext, preserve_replacemen
     }
 }
 
+/// Slot length used while this node is producing a leader window.
+fn leader_slot_duration(bank: &Bank, slot: Slot, extension: Duration) -> Duration {
+    Duration::from_nanos_u128(bank.ns_per_slot_at_slot(slot)).saturating_add(extension)
+}
+
 /// Returns the elapsed leader-window time at which `slot` must be completed.
-fn block_timeout(bank: &Bank, slot: Slot) -> Duration {
-    Duration::from_nanos_u128(bank.ns_per_slot_at_slot(slot))
-        .saturating_mul((leader_slot_index(slot) as u32).saturating_add(1))
+///
+/// The first slot starts `start_delay` after the window timer. Each slot then
+/// runs for nominal length plus the extension chosen when that slot opened.
+fn block_timeout(
+    bank: &Bank,
+    slot: Slot,
+    start_delay: Duration,
+    slot_extensions: &[Duration; 4],
+) -> Duration {
+    let idx = leader_slot_index(slot);
+    let nominal = Duration::from_nanos_u128(bank.ns_per_slot_at_slot(slot));
+    let mut total = start_delay;
+    for extension in slot_extensions.iter().take(idx.saturating_add(1)) {
+        total = total
+            .saturating_add(nominal)
+            .saturating_add(*extension);
+    }
+    total
         .saturating_sub(TIME_TO_COMPLETE_BLOCK_BROADCAST)
         .saturating_sub(BLOCK_PRODUCTION_BUFFER)
+}
+
+/// Remember `block_timer` (as wall time) as the start of the window beginning at `start_slot`,
+/// for stamping that slot's parent `BlockAndBankHash` trace event (see `trace_window_start`).
+fn set_trace_window_start(ctx: &mut LeaderContext, start_slot: Slot, block_timer: Instant) {
+    if !ctx.banking_tracer.is_enabled() {
+        return;
+    }
+    let window_start_wall = SystemTime::now()
+        .checked_sub(block_timer.elapsed())
+        .unwrap_or_else(SystemTime::now);
+    ctx.trace_window_start = Some((start_slot, window_start_wall));
+}
+
+/// Sleep until the first slot of this window is allowed to start.
+fn wait_for_first_slot_start(block_timer: Instant, start_delay: Duration) {
+    let Some(start_at) = block_timer.checked_add(start_delay) else {
+        return;
+    };
+    let Some(remaining) = start_at.checked_duration_since(Instant::now()) else {
+        return;
+    };
+    thread::sleep(remaining);
 }
 
 /// Select the freshest leader-window notification within one source.
@@ -696,7 +763,12 @@ fn produce_slot(
     block_timer: &mut Instant,
     working_bank: Arc<Bank>,
 ) -> Result<(), StartLeaderError> {
-    let timeout = block_timeout(&working_bank, slot);
+    let timeout = block_timeout(
+        &working_bank,
+        slot,
+        ctx.window_timing.start_delay,
+        &ctx.slot_extensions,
+    );
     trace!(
         "{}: waiting for leader bank {slot} to finish, remaining time: {}ms",
         ctx.my_pubkey,
@@ -741,7 +813,43 @@ fn produce_window(
     mut block_timer: Instant,
     ctx: &mut LeaderContext,
 ) -> Result<(), StartLeaderError> {
-    update_leader_window_clock(ctx, start_slot, block_timer);
+    let nominal_slot = Duration::from_nanos_u128(
+        ctx.sharable_banks
+            .root()
+            .ns_per_slot_at_slot(start_slot),
+    );
+    let setup = bundle_burst_tracker::init_leader_window(
+        block_timer,
+        nominal_slot,
+        leader_slot_index(start_slot),
+    );
+    ctx.window_timing = setup.timing;
+    ctx.slot_extensions = setup.slot_extensions;
+    ctx.dynamic_delay = setup.dynamic;
+    if setup.dynamic {
+        info!(
+            "{}: window {start_slot}-{end_slot} burst alignment delay={}us extension={}us \
+             period={}us",
+            ctx.my_pubkey,
+            setup.timing.start_delay.as_micros(),
+            setup.timing.slot_extension.as_micros(),
+            bundle_burst_tracker::current_burst_period().as_micros(),
+        );
+    } else {
+        info!(
+            "{}: window {start_slot}-{end_slot} fixed slot timing delay={}us extension={}us",
+            ctx.my_pubkey,
+            setup.timing.start_delay.as_micros(),
+            setup.timing.slot_extension.as_micros(),
+        );
+    }
+
+    // Before the start delay sleep: the trace must record the window start, not the delayed
+    // slot open.
+    set_trace_window_start(ctx, start_slot, block_timer);
+
+    wait_for_first_slot_start(block_timer, ctx.window_timing.start_delay);
+    update_leader_window_clock(ctx, start_slot, Instant::now());
     let mut window_production_start = Measure::start("window_production");
 
     produce_first_slot(
@@ -755,6 +863,38 @@ fn produce_window(
         if ctx.exit.load(Ordering::Relaxed) {
             break;
         }
+
+        // Dynamic path: rephase E and rebase clock onto this slot (uniform duration).
+        if ctx.dynamic_delay {
+            let idx = leader_slot_index(slot);
+            let slots_remaining = remaining_slots_in_window(slot) as u32;
+            let spent = ctx
+                .slot_extensions
+                .iter()
+                .take(idx)
+                .fold(Duration::ZERO, |acc, e| acc.saturating_add(*e));
+            let extension = bundle_burst_tracker::decide_remaining_slot_extension(
+                Instant::now(),
+                nominal_slot,
+                ctx.window_timing.start_delay,
+                spent,
+                slots_remaining,
+            );
+            if let Some(slot_ext) = ctx.slot_extensions.get_mut(idx) {
+                *slot_ext = extension;
+            }
+            ctx.window_timing.slot_extension = extension;
+            info!(
+                "{}: slot {slot} burst redecide extension={}us spent={}us \
+                 remaining_slots={slots_remaining} period={}us",
+                ctx.my_pubkey,
+                extension.as_micros(),
+                spent.as_micros(),
+                bundle_burst_tracker::current_burst_period().as_micros(),
+            );
+            update_leader_window_clock(ctx, slot, Instant::now());
+        }
+
         produce_intra_window_slot(slot, &mut block_timer, ctx)?;
     }
     if !ctx.exit.load(Ordering::Relaxed) {
@@ -1093,6 +1233,9 @@ fn handle_parent_ready(
     // If the optimistic parent doesn't match the one specified in ParentReady, then
     // this resets the block timer to the new parent's timer.
     *block_timer = leader_window_info.block_timer;
+    // The replacement bank below is built on the new parent: trace that parent at the new
+    // window start, not at the optimistic one.
+    set_trace_window_start(ctx, leader_window_info.start_slot, *block_timer);
 
     // Important: We must shutdown and drain the record receiver BEFORE sending the UpdateParent
     // marker. Otherwise, we could end up sending records for the old bank after the UpdateParent,
@@ -1176,7 +1319,15 @@ fn handle_parent_ready(
         reset_poh_recorder(&ctx.bank_forks.read().unwrap().working_bank(), ctx, false);
         PohRecorderError::ResetBankError(old_parent_slot, new_parent_slot)
     })?;
-    update_leader_window_clock(ctx, slot, *block_timer);
+    // Fixed path matches v4.4.1 (`*block_timer`). Dynamic path anchors after D.
+    let clock_started_at = if ctx.dynamic_delay {
+        block_timer
+            .checked_add(ctx.window_timing.start_delay)
+            .unwrap_or(*block_timer)
+    } else {
+        *block_timer
+    };
+    update_leader_window_clock(ctx, slot, clock_started_at);
 
     // Re-inject accumulated transactions back to banking stage for rescheduling
     let packets: Vec<BytesPacket> = recorded_txs
@@ -1211,7 +1362,7 @@ fn handle_parent_ready(
             // technically this send can evict to make room (which may drop a few packets)
             // but this should (hopefully) not be significant amounts since we are evicting
             // at most 1 batch.
-            .send(banking_packet_batch)
+            .send(banking_packet_batch, &None, &None)
             .map_err(|_| PohRecorderError::RescheduleTransactionsError(slot))?;
     }
 
@@ -1219,8 +1370,11 @@ fn handle_parent_ready(
 }
 
 fn update_leader_window_clock(ctx: &LeaderContext, slot: Slot, started_at: Instant) {
-    let slot_duration =
-        Duration::from_nanos_u128(ctx.sharable_banks.root().ns_per_slot_at_slot(slot));
+    let slot_duration = leader_slot_duration(
+        &ctx.sharable_banks.root(),
+        slot,
+        ctx.window_timing.slot_extension,
+    );
     ctx.alpenglow_slot_clock
         .update_leader(slot, started_at, slot_duration);
 }
@@ -1273,7 +1427,12 @@ fn start_leader_wait_for_parent_replay(
         ctx.my_pubkey
     );
     let my_pubkey = ctx.my_pubkey;
-    let timeout = block_timeout(&ctx.bank_forks.read().unwrap().root_bank(), slot);
+    let timeout = block_timeout(
+        &ctx.bank_forks.read().unwrap().root_bank(),
+        slot,
+        ctx.window_timing.start_delay,
+        &ctx.slot_extensions,
+    );
     let end_slot = last_of_consecutive_leader_slots(slot);
 
     let mut slot_delay_measure = Measure::start("slot_delay");
@@ -1489,11 +1648,29 @@ fn create_and_insert_leader_bank(
         slot,
         root_slot,
         leader,
+        &ctx.my_pubkey,
         ctx.rpc_subscriptions.as_deref(),
         &ctx.slot_status_notifier,
         NewBankOptions::default(),
     )
     .mark_leader_bank();
+    // make sure parent is frozen for finalized hashes via the above
+    // new()-ing of its child bank
+    //
+    // For the window's first slot, stamp the parent at the window start (ParentReady) rather
+    // than now (after the start delay): simulations anchor their leader window on this event.
+    let hash_event_time = match ctx.trace_window_start {
+        Some((window_start_slot, window_start_wall)) if window_start_slot == slot => {
+            window_start_wall
+        }
+        _ => SystemTime::now(),
+    };
+    ctx.banking_tracer.hash_event_at(
+        hash_event_time,
+        parent_slot,
+        &parent_bank.last_blockhash(),
+        &parent_bank.hash(),
+    );
 
     // If this is the first alpenglow block, set PoH to low power mode.
     // This is persisted in the recorder when we set bank.
@@ -1889,6 +2066,11 @@ mod tests {
             reward_certs_requestor,
             banking_stage_sender,
             metrics: LoopMetrics::default(),
+            banking_tracer: BankingTracer::new_disabled(),
+            window_timing: LeaderWindowTiming::ZERO,
+            slot_extensions: [Duration::ZERO; 4],
+            dynamic_delay: false,
+            trace_window_start: None,
             genesis_cert_block_marker: test_genesis_cert_block_marker(),
         };
         let shared_leader_state = ctx.poh_recorder.read().unwrap().shared_leader_state();
@@ -2009,6 +2191,7 @@ mod tests {
             bank_forks: bank_forks.clone(),
             bank_forks_controller,
             rpc_subscriptions: None,
+            banking_tracer: BankingTracer::new_disabled(),
             slot_status_notifier: None,
             entry_notification_sender: None,
             transaction_status_sender: None,
@@ -2016,6 +2199,10 @@ mod tests {
             reward_certs_requestor,
             banking_stage_sender,
             metrics: LoopMetrics::default(),
+            window_timing: LeaderWindowTiming::ZERO,
+            slot_extensions: [Duration::ZERO; 4],
+            dynamic_delay: false,
+            trace_window_start: None,
             genesis_cert_block_marker: GenesisCertBlockMarker {
                 slot: 0,
                 ..test_genesis_cert_block_marker()
@@ -2026,7 +2213,14 @@ mod tests {
         // replay. Only a few ms of the slot's budget are left.
         let slot = 12;
         let mut block_timer = Instant::now()
-            .checked_sub(block_timeout(&root_bank, slot) - Duration::from_millis(20))
+            .checked_sub(
+                block_timeout(
+                    &root_bank,
+                    slot,
+                    ctx.window_timing.start_delay,
+                    &ctx.slot_extensions,
+                ) - Duration::from_millis(20),
+            )
             .unwrap();
         let err = produce_first_slot(
             false,
@@ -2045,7 +2239,14 @@ mod tests {
         // Same for a slot later in the window.
         let slot = 13;
         let mut block_timer = Instant::now()
-            .checked_sub(block_timeout(&root_bank, slot) - Duration::from_millis(20))
+            .checked_sub(
+                block_timeout(
+                    &root_bank,
+                    slot,
+                    ctx.window_timing.start_delay,
+                    &ctx.slot_extensions,
+                ) - Duration::from_millis(20),
+            )
             .unwrap();
         let err = produce_intra_window_slot(slot, &mut block_timer, &mut ctx).unwrap_err();
         assert!(matches!(err, StartLeaderError::ReplayIsBehind(12, 13)));
@@ -2110,6 +2311,11 @@ mod tests {
             reward_certs_requestor,
             banking_stage_sender,
             metrics: LoopMetrics::default(),
+            banking_tracer: BankingTracer::new_disabled(),
+            window_timing: LeaderWindowTiming::ZERO,
+            slot_extensions: [Duration::ZERO; 4],
+            dynamic_delay: false,
+            trace_window_start: None,
             genesis_cert_block_marker: test_genesis_cert_block_marker(),
         };
 
@@ -2225,6 +2431,11 @@ mod tests {
             reward_certs_requestor,
             banking_stage_sender,
             metrics: LoopMetrics::default(),
+            banking_tracer: BankingTracer::new_disabled(),
+            window_timing: LeaderWindowTiming::ZERO,
+            slot_extensions: [Duration::ZERO; 4],
+            dynamic_delay: false,
+            trace_window_start: None,
             genesis_cert_block_marker,
         };
 
@@ -2296,6 +2507,11 @@ mod tests {
             reward_certs_requestor,
             banking_stage_sender,
             metrics: LoopMetrics::default(),
+            banking_tracer: BankingTracer::new_disabled(),
+            window_timing: LeaderWindowTiming::ZERO,
+            slot_extensions: [Duration::ZERO; 4],
+            dynamic_delay: false,
+            trace_window_start: None,
             genesis_cert_block_marker: test_genesis_cert_block_marker(),
         };
 
@@ -2429,6 +2645,11 @@ mod tests {
             reward_certs_requestor,
             banking_stage_sender,
             metrics: LoopMetrics::default(),
+            banking_tracer: BankingTracer::new_disabled(),
+            window_timing: LeaderWindowTiming::ZERO,
+            slot_extensions: [Duration::ZERO; 4],
+            dynamic_delay: false,
+            trace_window_start: None,
             genesis_cert_block_marker: test_genesis_cert_block_marker(),
         };
         let shared_leader_state = ctx.poh_recorder.read().unwrap().shared_leader_state();

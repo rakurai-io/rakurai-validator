@@ -22,6 +22,7 @@ use {
     thiserror::Error,
 };
 
+pub(crate) mod tip_distribution;
 pub(crate) mod tip_payment;
 
 // Anchor instruction discriminators of the tip-payment and tip-distribution programs.
@@ -87,7 +88,7 @@ impl Default for TipDistributionAccountConfig {
 pub struct TipManager {
     tip_payment_program_info: TipPaymentProgramInfo,
     tip_distribution_program_info: TipDistributionProgramInfo,
-    tip_distribution_account_config: TipDistributionAccountConfig,
+    pub tip_distribution_account_config: TipDistributionAccountConfig,
     tip_accounts: HashSet<Pubkey>,
 }
 
